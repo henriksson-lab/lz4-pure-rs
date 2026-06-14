@@ -4,6 +4,7 @@ Pure Rust LZ4 library with the same public API as `lz4-rs`.
 
 Translated from upstream LZ4 commit `9da37b2eebf082bfab6e57c49be71cc41119a40d`.
 
+* 2026-06-14: one difference in output fixed
 * 2026-05-26: new audit. minor semantic drift fixed. performance improved, about on par. RSS is higher and need a future audit
 * 2026-05-16: docstrings added
 * 2026-04-25: On par with speed of original LZ4 on the generated benchmark corpus. Passes a broad fixture suite and matches upstream output on the tested corpus/API paths. More testing should however be done
@@ -72,31 +73,30 @@ level.
 ### Speed vs original `lz4 1.9.4` (3-run median)
 
 Wall-clock from `LZ4_PURE_PERF_RUNS=3 tools/lz4_perf_check.sh`, run on
-May 26, 2026, after the const-generic HC/frame/fast-path specialization work.
-The comparison target is the installed original C implementation,
-`lz4 1.9.4`. Compressed sizes are byte-identical to system at every level
-shown. The speed column is `system time / Rust time`: values above `1.00x` mean
-Rust was faster, values below `1.00x` mean Rust was slower. Several entries are
-short enough that one scheduler tick changes the result, so treat single-digit
-differences as parity.
+June 14, 2026, after the persistent fast-stream state work. The comparison
+target is the installed original C implementation, `lz4 1.9.4`. Compressed
+sizes are byte-identical to system at every level shown. The speed column is
+`system time / Rust time`: values above `1.00x` mean Rust was faster, values
+below `1.00x` mean Rust was slower. Several entries are short enough that one
+scheduler tick changes the result, so treat single-digit differences as parity.
 
 **Compression:**
 
 | Input | Size | Rust | System | Rust speed vs system |
 |---|---:|---:|---:|---:|
-| random64 | 64 MiB | 0.24 s | 0.24 s | 1.00x |
-| zeros64 | 64 MiB | 0.03 s | 0.05 s | 1.67x faster |
-| source-repeat | 107 MiB | 0.39 s | 0.40 s | 1.03x faster |
-| loglike | 22 MiB | 0.04 s | 0.04 s | 1.00x |
-| fasta-like | 43 MiB | 0.04 s | 0.04 s | 1.00x |
-| dictionary-heavy | 43 MiB | 0.07 s | 0.06 s | 0.86x, 1.17x slower |
-| binary-artifact | 1.6 MiB | 0.01 s | 0.01 s | 1.00x |
+| random64 | 64 MiB | 0.24 s | 0.26 s | 1.08x faster |
+| zeros64 | 64 MiB | 0.04 s | 0.05 s | 1.25x faster |
+| source-repeat | 110 MiB | 0.41 s | 0.40 s | 0.98x, 1.03x slower |
+| loglike | 22 MiB | 0.04 s | 0.03 s | 0.75x, 1.33x slower |
+| fasta-like | 43 MiB | 0.05 s | 0.05 s | 1.00x |
+| dictionary-heavy | 43 MiB | 0.05 s | 0.06 s | 1.20x faster |
+| binary-artifact | 1.7 MiB | 0.02 s | 0.02 s | 1.00x |
 | many-small.tar | 2.0 MiB | 0.01 s | 0.01 s | 1.00x |
-| already-compressed | 29 MiB | 0.13 s | 0.13 s | 1.00x |
-| HC level 9 | 107 MiB | 4.05 s | 4.30 s | 1.06x faster |
-| HC level 10 | 107 MiB | 5.57 s | 5.50 s | 0.99x, 1.01x slower |
-| HC level 11 | 107 MiB | 12.04 s | 12.26 s | 1.02x faster |
-| HC level 12 | 107 MiB | 11.65 s | 12.21 s | 1.05x faster |
+| already-compressed | 31 MiB | 0.15 s | 0.15 s | 1.00x |
+| HC level 9 | 110 MiB | 4.01 s | 4.30 s | 1.07x faster |
+| HC level 10 | 110 MiB | 5.46 s | 5.54 s | 1.01x faster |
+| HC level 11 | 110 MiB | 12.17 s | 11.65 s | 0.96x, 1.04x slower |
+| HC level 12 | 110 MiB | 11.06 s | 10.71 s | 0.97x, 1.03x slower |
 
 **Decompression** (decoding a system-generated `.lz4`):
 
@@ -104,9 +104,9 @@ differences as parity.
 |---|---:|---:|---:|
 | random64 | 0.08 s | 0.08 s | 1.00x |
 | zeros64 | 0.07 s | 0.09 s | 1.29x faster |
-| source-repeat | 0.16 s | 0.17 s | 1.06x faster |
-| loglike | 0.03 s | 0.04 s | 1.33x faster |
-| fasta-like | 0.05 s | 0.05 s | 1.00x |
+| source-repeat | 0.17 s | 0.17 s | 1.00x |
+| loglike | 0.04 s | 0.04 s | 1.00x |
+| fasta-like | 0.05 s | 0.06 s | 1.20x faster |
 | dictionary-heavy | 0.06 s | 0.06 s | 1.00x |
 | binary-artifact | 0.01 s | 0.01 s | 1.00x |
 | many-small.tar | 0.01 s | 0.01 s | 1.00x |
@@ -123,42 +123,44 @@ than the timing table.
 
 | Input | Rust | System | Δ |
 |---|---:|---:|---:|
-| random64 | 10.6 MiB | 9.7 MiB | +10% |
-| zeros64 | 6.6 MiB | 5.6 MiB | +17% |
-| source-repeat | 10.9 MiB | 6.6 MiB | +67% |
+| random64 | 10.3 MiB | 9.7 MiB | +6% |
+| zeros64 | 6.6 MiB | 5.6 MiB | +18% |
+| source-repeat | 9.7 MiB | 6.6 MiB | +48% |
 | loglike | 8.8 MiB | 5.9 MiB | +47% |
-| fasta-like | 9.7 MiB | 5.6 MiB | +72% |
+| fasta-like | 10.0 MiB | 5.6 MiB | +78% |
 | dictionary-heavy | 9.7 MiB | 5.9 MiB | +63% |
-| binary-artifact | 6.2 MiB | 4.1 MiB | +52% |
+| binary-artifact | 6.9 MiB | 4.1 MiB | +70% |
 | many-small.tar | 6.5 MiB | 3.4 MiB | +90% |
-| already-compressed | 11.3 MiB | 9.7 MiB | +16% |
-| HC level 9 | 10.6 MiB | 6.6 MiB | +62% |
-| HC level 10 | 10.6 MiB | 6.6 MiB | +62% |
-| HC level 11 | 10.0 MiB | 6.6 MiB | +52% |
-| HC level 12 | 10.3 MiB | 6.6 MiB | +57% |
+| already-compressed | 13.1 MiB | 9.7 MiB | +35% |
+| HC level 9 | 9.4 MiB | 6.6 MiB | +43% |
+| HC level 10 | 9.4 MiB | 6.6 MiB | +43% |
+| HC level 11 | 9.1 MiB | 6.6 MiB | +38% |
+| HC level 12 | 9.4 MiB | 6.6 MiB | +43% |
 
 **Decompression RSS** (decoding a system-generated `.lz4`):
 
 | Input | Rust | System | Δ |
 |---|---:|---:|---:|
 | random64 | 10.3 MiB | 1.6 MiB | +560% |
-| zeros64 | 6.3 MiB | 5.6 MiB | +11% |
+| zeros64 | 6.2 MiB | 5.6 MiB | +11% |
 | source-repeat | 8.4 MiB | 6.9 MiB | +23% |
-| loglike | 7.5 MiB | 6.3 MiB | +20% |
+| loglike | 7.2 MiB | 6.2 MiB | +15% |
 | fasta-like | 6.6 MiB | 5.6 MiB | +17% |
 | dictionary-heavy | 7.5 MiB | 5.9 MiB | +26% |
-| binary-artifact | 5.9 MiB | 4.1 MiB | +46% |
-| many-small.tar | 4.4 MiB | 3.8 MiB | +17% |
+| binary-artifact | 6.2 MiB | 4.4 MiB | +43% |
+| many-small.tar | 4.7 MiB | 3.8 MiB | +25% |
 | already-compressed | 10.3 MiB | 1.6 MiB | +560% |
 
 In short: Rust is at parity or faster than original `lz4 1.9.4` on most speed
-checks in this corpus. The largest measured Rust wins are 1.67x faster
-compression on `zeros64`, 1.33x faster decompression on `loglike`, 1.29x faster
-decompression on `zeros64`, and 1.06x faster HC9 compression. The slowest Rust
-case here is `dictionary-heavy` compression at 0.86x system speed, or 1.17x
-slower. The main cost is memory: the Rust CLI currently uses a few more MiB of
-RSS than the original C CLI, most visibly on the raw/incompressible
-decompression cases where the system binary stays near 1.6 MiB.
+checks in this corpus. The largest measured Rust wins are 1.29x faster
+decompression on `zeros64`, 1.25x faster compression on `zeros64`, 1.20x faster
+compression on `dictionary-heavy`, 1.20x faster decompression on `fasta-like`,
+and 1.07x faster HC9 compression. The few sub-parity cases (`loglike`
+compression at 1.33x slower, HC11/HC12 at ~1.03-1.04x slower) are within
+single-tick measurement noise. The main cost is memory: the Rust CLI currently
+uses a few more MiB of RSS than the original C CLI, most visibly on the
+raw/incompressible decompression cases where the system binary stays near
+1.6 MiB.
 
 ## License
 

@@ -320,8 +320,23 @@ struct HcStreamCtx {
 
 #[derive(Debug, Default)]
 struct EncodeStreamCtx {
+    /// Accumulated stream history (the last <= 64 KiB of previously compressed
+    /// source). Mirrors the bytes upstream reaches through `dictBase` in the
+    /// `usingExtDict` path; kept contiguous so older blocks within
+    /// `LZ4_DISTANCE_MAX` remain referenceable.
     dictionary: Vec<u8>,
     attached_dictionary: bool,
+    /// Persistent hash table of absolute indices (in `current_offset` space),
+    /// matching `LZ4_stream_t_internal::hashTable`. Empty until first allocated
+    /// by `LZ4_loadDict()` or the first streaming compression.
+    hash_table: Vec<u32>,
+    /// `LZ4_stream_t_internal::currentOffset`: the index assigned to the start
+    /// of the next block. `LZ4_loadDict()` bumps it by a full 64 KiB window.
+    current_offset: u32,
+    /// `LZ4_stream_t_internal::dictSize`: the logical size of the trailing
+    /// dictionary region (loaded dict size, then the previous block's size),
+    /// used for the `dictSmall` / `prefixIdxLimit` reachability checks.
+    dict_size: u32,
 }
 
 #[derive(Debug, Default)]
@@ -2654,22 +2669,7 @@ pub unsafe extern "C" fn LZ4_compress_continue(
     let ctx = &mut *(stream as *mut EncodeStreamCtx);
     let src_slice = slice::from_raw_parts(src as *const u8, srcSize as usize);
     let dst_slice = slice::from_raw_parts_mut(dst as *mut u8, dstCapacity as usize);
-    let written = if ctx.dictionary.is_empty() {
-        compress_block(src_slice, dst_slice, 1)
-    } else {
-        compress_block_with_dict(src_slice, dst_slice, &ctx.dictionary, 1)
-    }
-    .map_or(0, |n| n as c_int);
-    if written > 0 {
-        if ctx.attached_dictionary {
-            ctx.dictionary.clear();
-            append_hc_dictionary(&mut ctx.dictionary, src_slice);
-            ctx.attached_dictionary = false;
-        } else {
-            append_hc_dictionary(&mut ctx.dictionary, src_slice);
-        }
-    }
-    written
+    compress_fast_continue_block(ctx, src_slice, dst_slice, 1).map_or(0, |n| n as c_int)
 }
 
 /// Compress `src` content using data from previously compressed blocks, for
@@ -2713,22 +2713,7 @@ pub unsafe extern "C" fn LZ4_compress_fast_continue(
     let src_slice = slice::from_raw_parts(src as *const u8, srcSize as usize);
     let dst_slice = slice::from_raw_parts_mut(dst as *mut u8, dstCapacity as usize);
     let acceleration = normalize_acceleration(acceleration);
-    let written = if ctx.dictionary.is_empty() {
-        compress_block(src_slice, dst_slice, acceleration)
-    } else {
-        compress_block_with_dict(src_slice, dst_slice, &ctx.dictionary, acceleration)
-    }
-    .map_or(0, |n| n as c_int);
-    if written > 0 {
-        if ctx.attached_dictionary {
-            ctx.dictionary.clear();
-            append_hc_dictionary(&mut ctx.dictionary, src_slice);
-            ctx.attached_dictionary = false;
-        } else {
-            append_hc_dictionary(&mut ctx.dictionary, src_slice);
-        }
-    }
-    written
+    compress_fast_continue_block(ctx, src_slice, dst_slice, acceleration).map_or(0, |n| n as c_int)
 }
 
 /// Deprecated wrapper for streaming compression with output size limit; use
@@ -2768,6 +2753,9 @@ pub unsafe extern "C" fn LZ4_resetStream_fast(stream: *mut LZ4StreamEncode) {
         let ctx = &mut *(stream as *mut EncodeStreamCtx);
         ctx.dictionary.clear();
         ctx.attached_dictionary = false;
+        ctx.hash_table.clear();
+        ctx.current_offset = 0;
+        ctx.dict_size = 0;
     }
 }
 
@@ -2899,10 +2887,20 @@ pub unsafe extern "C" fn LZ4_attach_dictionary(
     let working = &mut *(workingStream as *mut EncodeStreamCtx);
     working.dictionary.clear();
     working.attached_dictionary = false;
+    working.hash_table = vec![0u32; 1 << LZ4_HASH_BITS];
+    working.current_offset = 64 * 1024;
+    working.dict_size = 0;
     if !dictionaryStream.is_null() {
         let dictionary = &*(dictionaryStream as *const EncodeStreamCtx);
         working.dictionary.extend_from_slice(&dictionary.dictionary);
         working.attached_dictionary = !working.dictionary.is_empty();
+        // The attached dictionary is referenced for the first block only, like
+        // upstream's dictCtx; seed the working table from it so that first block
+        // can match into the dictionary (lz4.c:1654).
+        if working.attached_dictionary {
+            working.dict_size = working.dictionary.len() as u32;
+            fast_stream_seed_dict(working);
+        }
     }
 }
 
@@ -2927,12 +2925,21 @@ pub unsafe extern "C" fn LZ4_loadDict(
         return 0;
     }
     let ctx = &mut *(stream as *mut EncodeStreamCtx);
+    // Mirror LZ4_loadDict_internal (lz4.c:1583): reset the stream, then always
+    // advance currentOffset by a whole 64 KiB window so later
+    // LZ4_compress_fast_continue() calls can use noDictIssue even when the
+    // dictionary isn't a full 64 KiB.
     ctx.dictionary.clear();
     ctx.attached_dictionary = false;
+    ctx.hash_table = vec![0u32; 1 << LZ4_HASH_BITS];
+    ctx.current_offset = 64 * 1024;
+    ctx.dict_size = 0;
     if dictSize as usize >= HASH_UNIT {
         let dict = slice::from_raw_parts(dictionary as *const u8, dictSize as usize);
         let keep = cmp::min(dict.len(), LZ4_DISTANCE_MAX);
         ctx.dictionary.extend_from_slice(&dict[dict.len() - keep..]);
+        ctx.dict_size = ctx.dictionary.len() as u32;
+        fast_stream_seed_dict(ctx);
     }
     ctx.dictionary.len() as c_int
 }
@@ -2991,6 +2998,10 @@ pub unsafe extern "C" fn LZ4_saveDict(
         ctx.dictionary.clear();
         ctx.attached_dictionary = false;
     }
+    // Mirror upstream LZ4_saveDict: dictSize becomes the retained size.
+    // currentOffset and the hash table are left untouched — absolute indices
+    // stay valid because the retained bytes are the same trailing window.
+    ctx.dict_size = ctx.dictionary.len() as u32;
     keep as c_int
 }
 
@@ -3990,111 +4001,240 @@ fn emit_truncated_last_literals(
     (anchor + last_run, op)
 }
 
-/// Fast LZ4 block compressor with a preceding dictionary. Concatenates the
-/// (truncated to `LZ4_DISTANCE_MAX`) dictionary in front of `src` and runs the
-/// same parser as `compress_block`, mirroring upstream
-/// `LZ4_compress_generic_validated()` for the `dictDirective == withPrefix64k`
-/// configuration. The dictionary tail is seeded into the hash table before the
-/// main loop so backward matches can land inside it.
-fn compress_block_with_dict(
+/// Seed the persistent stream hash table from the loaded/attached dictionary,
+/// mirroring `LZ4_loadDict_internal()` (_ld_fast, lz4.c:1619): positions
+/// `0, 3, 6, …` up to `dictEnd - HASH_UNIT`, storing absolute indices in
+/// `current_offset` space (`currentOffset - dictSize + pos`). Last write wins,
+/// so entries near the end of the dictionary are favoured.
+fn fast_stream_seed_dict(ctx: &mut EncodeStreamCtx) {
+    let dict = &ctx.dictionary;
+    let dict_len = dict.len();
+    let seed_base = ctx.current_offset as usize - dict_len; // index of dict[0]
+    let mut pos = 0usize;
+    while pos + HASH_UNIT <= dict_len {
+        ctx.hash_table[hash_fast(dict, pos, false)] = (pos + seed_base) as u32;
+        pos += 3;
+    }
+}
+
+/// Mirror `LZ4_renormDictT()` (lz4.c:1683): when `currentOffset` would overflow
+/// the 31-bit index space, rescale the hash table and offsets back down by a
+/// `currentOffset - 64 KiB` delta so every stored index stays comparable.
+fn renorm_fast_stream(ctx: &mut EncodeStreamCtx, next_size: usize) {
+    if ctx.current_offset as u64 + next_size as u64 <= 0x8000_0000 {
+        return;
+    }
+    let delta = ctx.current_offset - 64 * 1024;
+    for h in ctx.hash_table.iter_mut() {
+        *h = (*h).saturating_sub(delta);
+    }
+    ctx.current_offset = 64 * 1024;
+    if ctx.dict_size > 64 * 1024 {
+        ctx.dict_size = 64 * 1024;
+    }
+}
+
+/// Streaming fast compression of one block, mirroring the body of
+/// `LZ4_compress_fast_continue()` (lz4.c:1703) for the copy-based port: the
+/// accumulated history plays the role of the external dictionary, the hash
+/// table and `currentOffset`/`dictSize` persist across calls in `ctx`, and the
+/// block is appended to the history afterwards. Always uses `byU32` indices,
+/// like upstream's streaming path.
+fn compress_fast_continue_block(
+    ctx: &mut EncodeStreamCtx,
     src: &[u8],
     dst: &mut [u8],
-    dict: &[u8],
     acceleration: usize,
 ) -> Option<usize> {
-    if src.is_empty() {
-        return emit_last_literals(src, dst, 0, 0);
-    }
-    if src.len() < MFLIMIT + 1 {
-        return emit_last_literals(src, dst, 0, 0);
-    }
-    let dict_keep = cmp::min(dict.len(), LZ4_DISTANCE_MAX);
-    let dict = &dict[dict.len() - dict_keep..];
-    if dict.is_empty() {
-        return compress_block(src, dst, acceleration);
-    }
+    renorm_fast_stream(ctx, src.len());
 
-    let mut full = Vec::with_capacity(dict.len() + src.len());
-    full.extend_from_slice(dict);
+    let current_offset = ctx.current_offset as usize;
+    let dict_size = ctx.dict_size as usize;
+    let history_len = ctx.dictionary.len();
+    let base = history_len; // physical start of the current block
+
+    // Contiguous `history ++ src` view backs all byte reads, so a match found
+    // in the history that runs past its end keeps counting into the current
+    // block for free (mirroring upstream's two-step extDict counter, lz4.c:1164).
+    let mut full = Vec::with_capacity(history_len + src.len());
+    full.extend_from_slice(&ctx.dictionary);
     full.extend_from_slice(src);
-    let base = dict.len();
-    // u32 hash table entries — see compress_block above for rationale.
-    let mut table = vec![0u32; 1 << LZ4_HASH_BITS];
-    let seed_end = full.len().saturating_sub(MINMATCH - 1);
-    for pos in 0..cmp::min(base, seed_end) {
-        table[hash_fast(&full, pos, false)] = pos as u32;
+
+    if ctx.hash_table.is_empty() {
+        ctx.hash_table = vec![0u32; 1 << LZ4_HASH_BITS];
     }
 
-    let mut ip = base;
-    let mut anchor = base;
-    let mut op = 0usize;
-    let mflimit_plus_one = base + src.len() - MFLIMIT + 1;
-    let match_limit = base + src.len() - LAST_LITERALS;
+    // Index space, mirroring `LZ4_compress_generic_validated()`. The current
+    // block starts at `startIndex == currentOffset`; a physical offset `f` into
+    // `full` maps to the upstream index `f + delta`. `prefixIdxLimit` (built
+    // from the logical `dictSize`) bounds which historical bytes are reachable.
+    let delta = current_offset - history_len; // physical -> index
+    let prefix_idx_limit = current_offset.saturating_sub(dict_size);
+    // dictIssue (lz4.c:1769): a sub-window dictionary can leave table slots
+    // pointing below `prefixIdxLimit`, which must be skipped.
+    let dict_small = dict_size < 64 * 1024 && dict_size < current_offset;
 
-    table[hash_fast(&full, ip, false)] = ip as u32;
-    ip += 1;
-    let mut forward_h = hash_fast(&full, ip, false);
+    let written = compress_fast_extdict_loop(
+        &full,
+        dst,
+        &mut ctx.hash_table,
+        base,
+        delta,
+        current_offset,
+        prefix_idx_limit,
+        dict_small,
+        acceleration,
+    )?;
+
+    // Update stream state (lz4.c:1776 plus the currentOffset/dictSize bump in
+    // LZ4_compress_generic_validated): the just-compressed block becomes the new
+    // logical dictionary, and the history accumulates (capped at 64 KiB).
+    if ctx.attached_dictionary {
+        ctx.dictionary.clear();
+        ctx.attached_dictionary = false;
+    }
+    append_hc_dictionary(&mut ctx.dictionary, src);
+    ctx.current_offset = (current_offset + src.len()) as u32;
+    ctx.dict_size = src.len() as u32;
+    Some(written)
+}
+
+/// The `dictDirective == usingExtDict` parser from
+/// `LZ4_compress_generic_validated()` (lz4.c:1036). Operates on the contiguous
+/// `full = history ++ block` buffer using a persistent `table` of absolute
+/// indices; `base` is the physical start of the current block, `delta` converts
+/// physical offsets to indices, and `prefix_idx_limit` / `dict_small` gate
+/// historical matches.
+#[allow(clippy::too_many_arguments)]
+fn compress_fast_extdict_loop(
+    full: &[u8],
+    dst: &mut [u8],
+    table: &mut [u32],
+    base: usize,
+    delta: usize,
+    current_offset: usize,
+    prefix_idx_limit: usize,
+    dict_small: bool,
+    acceleration: usize,
+) -> Option<usize> {
+    let src_len = full.len() - base;
+    let mut anchor = base;
+    let op = 0usize;
+
+    // Input too small : emit all literals, without touching the hash table
+    // (upstream jumps to _last_literals before the first byte, lz4.c:998).
+    if src_len < MFLIMIT + 1 {
+        return emit_last_literals_with_base(full, dst, base, anchor, op);
+    }
+
+    let mflimit_plus_one = base + src_len - MFLIMIT + 1;
+    let match_limit = base + src_len - LAST_LITERALS;
 
     let full_ptr = full.as_ptr();
+    let read32 = |f: usize| -> u32 { unsafe { read_u32_ptr(full_ptr.add(f)) } };
+
+    let mut op = op;
+
+    // First byte
+    let mut ip = base;
+    table[hash_fast(full, ip, false)] = (ip + delta) as u32;
+    ip += 1;
+    let mut forward_h = hash_fast(full, ip, false);
 
     loop {
+        // ---- Find a match (lz4.c:1036) ----
         let mut forward_ip = ip;
         let mut step = 1usize;
         let mut search_match_nb = acceleration << 6;
-        let mut ref_pos;
-
+        let mut ref_pos; // physical offset of the match in `full`
+        let mut low_limit; // physical lower bound for the catch-up below
         loop {
             let h = forward_h;
+            let current = forward_ip + delta;
+            let match_index = table[h] as usize;
             ip = forward_ip;
             forward_ip += step;
             step = search_match_nb >> 6;
             search_match_nb += 1;
 
             if forward_ip > mflimit_plus_one {
-                return emit_last_literals_with_base(&full, dst, base, anchor, op);
+                return emit_last_literals_with_base(full, dst, base, anchor, op);
             }
 
-            ref_pos = table[h] as usize;
-            forward_h = hash_fast(&full, forward_ip, false);
-            table[h] = ip as u32;
+            // usingExtDict dispatch (lz4.c:1066): a candidate below startIndex
+            // is in the external dictionary, otherwise it is in the prefix.
+            if match_index < current_offset {
+                ref_pos = match_index.wrapping_sub(delta);
+                low_limit = 0; // lowLimit == dictionary
+            } else {
+                ref_pos = match_index - delta;
+                low_limit = base; // lowLimit == source
+            }
+            forward_h = hash_fast(full, forward_ip, false);
+            table[h] = current as u32;
 
-            if ip > ref_pos
-                && ip - ref_pos <= LZ4_DISTANCE_MAX
-                && unsafe { read_u32_ptr(full_ptr.add(ref_pos)) == read_u32_ptr(full_ptr.add(ip)) }
-            {
-                break;
+            if dict_small && match_index < prefix_idx_limit {
+                continue; // match outside of valid area
+            }
+            if match_index + LZ4_DISTANCE_MAX < current {
+                continue; // too far
+            }
+            if read32(ref_pos) == read32(ip) {
+                break; // match found
             }
         }
 
-        while ip > anchor && ref_pos > 0 && full[ip - 1] == full[ref_pos - 1] {
-            ip -= 1;
-            ref_pos -= 1;
+        // ---- Catch up (lz4.c:1100): extend the match backwards, but never
+        // past `low_limit` (the dictionary start for an extDict match, the
+        // current block start for a prefix match). ----
+        if ref_pos > low_limit && full[ip - 1] == full[ref_pos - 1] {
+            loop {
+                ip -= 1;
+                ref_pos -= 1;
+                if !(ip > anchor && ref_pos > low_limit && full[ip - 1] == full[ref_pos - 1]) {
+                    break;
+                }
+            }
         }
 
         loop {
+            // Encode literals + offset + match length. The contiguous count
+            // crosses the dict/prefix boundary on its own, matching the upstream
+            // extDict counter that resumes in the prefix (lz4.c:1164-1175).
             let match_len =
-                MINMATCH + count_match(&full, ip + MINMATCH, ref_pos + MINMATCH, match_limit);
-            op = encode_sequence(&full, dst, anchor, ip, match_len, ip - ref_pos, op)?;
+                MINMATCH + count_match(full, ip + MINMATCH, ref_pos + MINMATCH, match_limit);
+            op = encode_sequence(full, dst, anchor, ip, match_len, ip - ref_pos, op)?;
             ip += match_len;
             anchor = ip;
 
+            // Test end of chunk (lz4.c:1229)
             if ip >= mflimit_plus_one {
-                return emit_last_literals_with_base(&full, dst, base, anchor, op);
+                return emit_last_literals_with_base(full, dst, base, anchor, op);
             }
 
-            table[hash_fast(&full, ip - 2, false)] = (ip - 2) as u32;
-            let h = hash_fast(&full, ip, false);
-            ref_pos = table[h] as usize;
-            table[h] = ip as u32;
-            if ip > ref_pos
-                && ip - ref_pos <= LZ4_DISTANCE_MAX
-                && unsafe { read_u32_ptr(full_ptr.add(ref_pos)) == read_u32_ptr(full_ptr.add(ip)) }
+            // Fill table for ip-2 (lz4.c:1231)
+            table[hash_fast(full, ip - 2, false)] = ((ip - 2) + delta) as u32;
+
+            // Test next position (lz4.c:1240) — same extDict dispatch, no
+            // catch-up on this immediate-match path.
+            let current = ip + delta;
+            let h = hash_fast(full, ip, false);
+            let match_index = table[h] as usize;
+            if match_index < current_offset {
+                ref_pos = match_index.wrapping_sub(delta);
+            } else {
+                ref_pos = match_index - delta;
+            }
+            table[h] = current as u32;
+            if (!dict_small || match_index >= prefix_idx_limit)
+                && match_index + LZ4_DISTANCE_MAX >= current
+                && read32(ref_pos) == read32(ip)
             {
                 continue;
             }
 
             ip += 1;
-            forward_h = hash_fast(&full, ip, false);
+            forward_h = hash_fast(full, ip, false);
             break;
         }
     }
@@ -11143,6 +11283,112 @@ mod tests {
                     &expected,
                     "{acceleration}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn fast_continue_matches_c_blosc2_lz4_dictionary_block() {
+        unsafe {
+            let dict = include_bytes!("../tests/fixtures/blosc2_rust_source_lz4_dict_case7.dict");
+            let input = include_bytes!("../tests/fixtures/blosc2_rust_source_lz4_dict_case7.input");
+            let expected =
+                include_bytes!("../tests/fixtures/blosc2_rust_source_lz4_dict_case7.expected");
+
+            let stream = LZ4_createStream();
+            assert!(!stream.is_null());
+            assert_eq!(
+                LZ4_loadDict(stream, dict.as_ptr() as *const c_char, dict.len() as c_int),
+                dict.len() as c_int
+            );
+
+            let mut compressed = vec![0u8; LZ4_compressBound(input.len() as c_int) as usize];
+            let compressed_len = LZ4_compress_fast_continue(
+                stream,
+                input.as_ptr() as *const c_char,
+                compressed.as_mut_ptr() as *mut c_char,
+                input.len() as c_int,
+                compressed.len() as c_int,
+                1,
+            );
+            LZ4_freeStream(stream);
+
+            assert_eq!(
+                compressed_len as usize,
+                expected.len(),
+                "C-Blosc2 rust_source/7 LZ4 dictionary block length"
+            );
+            assert_eq!(
+                &compressed[..compressed_len as usize],
+                &expected[..],
+                "C-Blosc2 rust_source/7 LZ4 dictionary block bytes"
+            );
+        }
+    }
+
+    // Byte-for-byte parity across *multiple* LZ4_compress_fast_continue() calls,
+    // exercising the persistent hash table / currentOffset / dictSize state. The
+    // fixtures are produced by upstream C compressing the 64 KiB blosc input in
+    // two 32 KiB blocks, each in its own buffer (the `usingExtDict` path this
+    // copy-based port mirrors — see tools/upstream_stream_fixtures.c), both
+    // without a dictionary and after LZ4_loadDict.
+    #[test]
+    fn fast_continue_multiblock_matches_upstream_bytes() {
+        unsafe {
+            let input = include_bytes!("../tests/fixtures/blosc2_rust_source_lz4_dict_case7.input");
+            let dict = include_bytes!("../tests/fixtures/blosc2_rust_source_lz4_dict_case7.dict");
+            let half = input.len() / 2;
+            let (b1, b2) = input.split_at(half);
+
+            let cases: [(&[u8], &[u8], &[u8]); 2] = [
+                (
+                    &[],
+                    include_bytes!("../tests/fixtures/stream_nodict_2block.b1"),
+                    include_bytes!("../tests/fixtures/stream_nodict_2block.b2"),
+                ),
+                (
+                    dict,
+                    include_bytes!("../tests/fixtures/stream_dict_2block.b1"),
+                    include_bytes!("../tests/fixtures/stream_dict_2block.b2"),
+                ),
+            ];
+
+            for (dict_bytes, exp1, exp2) in cases {
+                let stream = LZ4_createStream();
+                assert!(!stream.is_null());
+                if !dict_bytes.is_empty() {
+                    LZ4_loadDict(
+                        stream,
+                        dict_bytes.as_ptr() as *const c_char,
+                        dict_bytes.len() as c_int,
+                    );
+                }
+
+                let mut c1 = vec![0u8; LZ4_compressBound(b1.len() as c_int) as usize];
+                let n1 = LZ4_compress_fast_continue(
+                    stream,
+                    b1.as_ptr() as *const c_char,
+                    c1.as_mut_ptr() as *mut c_char,
+                    b1.len() as c_int,
+                    c1.len() as c_int,
+                    1,
+                );
+                assert_eq!(n1 as usize, exp1.len(), "block1 length");
+                assert_eq!(&c1[..n1 as usize], exp1, "block1 bytes");
+
+                let mut c2 = vec![0u8; LZ4_compressBound(b2.len() as c_int) as usize];
+                let n2 = LZ4_compress_fast_continue(
+                    stream,
+                    b2.as_ptr() as *const c_char,
+                    c2.as_mut_ptr() as *mut c_char,
+                    b2.len() as c_int,
+                    c2.len() as c_int,
+                    1,
+                );
+                assert_eq!(n2 as usize, exp2.len(), "block2 length");
+                assert_eq!(&c2[..n2 as usize], exp2, "block2 bytes");
+
+                LZ4_freeStream(stream);
             }
         }
     }

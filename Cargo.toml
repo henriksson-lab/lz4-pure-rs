@@ -1,10 +1,12 @@
 [package]
 name = "lz4-pure-rs"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "BSD-2-Clause"
 description = "Pure Rust LZ4 library"
 readme = "README.md"
+keywords = ["lz4", "compression", "codec", "decompress", "lossless"]
+categories = ["compression", "encoding"]
 repository = "https://github.com/henriksson-lab/lz4-pure-rs"
 documentation = "https://docs.rs/lz4-pure-rs"
 include = [
