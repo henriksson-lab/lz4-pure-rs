@@ -1,0 +1,1900 @@
+//! Core compression and decompression engine for Blosc2 chunks.
+//!
+//! This module implements the chunk-level compress/decompress pipeline:
+//! block splitting and sizing, the filter pipeline (shuffle, bitshuffle,
+//! delta, trunc_prec), codec dispatch (BloscLZ, LZ4, LZ4HC, Zlib, Zstd),
+//! special-value chunks, dictionary training, variable-length blocks and
+//! the Blosc1 compatibility wrappers.
+//!
+//! The public API exposes the high-level [`compress`]/[`decompress`] pair
+//! together with their `*_with_dparams` / `*_with_threads` variants,
+//! [`CParams`]/[`DParams`] parameter structs, and the Blosc1-style helpers
+//! [`blosc1_compress`]/[`blosc1_decompress`]. Process-wide settings used by
+//! the Blosc1 API are exposed via the `blosc1_set_*` / `blosc2_set_*`
+//! family of functions.
+
+#![allow(clippy::too_many_arguments, clippy::type_complexity)]
+
+use crate::codecs;
+use crate::constants::*;
+use crate::filters;
+use crate::header::ChunkHeader;
+use rayon::prelude::*;
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::{c_uint, c_void};
+use std::sync::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use zstd_pure_rs::common::bits::ZSTD_highbit32;
+use zstd_pure_rs::common::error::ERR_isError;
+use zstd_pure_rs::common::xxhash::XXH64;
+use zstd_pure_rs::compress::fse_compress::FSE_normalizeCount;
+use zstd_pure_rs::compress::fse_compress::FSE_writeNCount;
+use zstd_pure_rs::compress::huf_compress::{
+    HUF_buildCTable_wksp, HUF_optimalTableLog, HUF_readCTableHeader, HUF_writeCTable,
+    HUF_CTABLE_WORKSPACE_SIZE_U32,
+};
+use zstd_pure_rs::compress::zstd_compress::{
+    ZSTD_compressBegin_usingCDict_deprecated, ZSTD_compressBlock_deprecated, ZSTD_compressBound,
+    ZSTD_compress_usingCDict, ZSTD_createCCtx, ZSTD_createCDict, ZSTD_createCDict_byReference,
+    ZSTD_getSeqStore,
+};
+use zstd_pure_rs::compress::zstd_hashes::ZSTD_hashPtr;
+use zstd_pure_rs::decompress::zstd_decompress::ZSTD_MAGIC_DICTIONARY;
+use zstd_pure_rs::decompress::zstd_decompress_block::{
+    LLFSELog, MLFSELog, MaxLL, MaxML, MaxOff, OffFSELog,
+};
+
+#[cfg(feature = "_ffi")]
+#[repr(C)]
+struct Blosc2DParamsFfi {
+    nthreads: i16,
+    schunk: *mut c_void,
+    postfilter: *mut c_void,
+    postparams: *mut c_void,
+    typesize: i32,
+}
+
+unsafe extern "C" {
+    fn ZDICT_trainFromBuffer(
+        dict_buffer: *mut c_void,
+        dict_buffer_capacity: usize,
+        samples_buffer: *const c_void,
+        samples_sizes: *const usize,
+        nb_samples: c_uint,
+    ) -> usize;
+    fn ZDICT_isError(error_code: usize) -> c_uint;
+}
+
+#[cfg(feature = "_ffi")]
+unsafe extern "C" {
+    #[link_name = "blosc2_decompress"]
+    fn c_blosc2_decompress(
+        src: *const c_void,
+        srcsize: i32,
+        dest: *mut c_void,
+        destsize: i32,
+    ) -> i32;
+    #[link_name = "blosc2_create_dctx"]
+    fn c_blosc2_create_dctx(dparams: Blosc2DParamsFfi) -> *mut c_void;
+    #[link_name = "blosc2_free_ctx"]
+    fn c_blosc2_free_ctx(context: *mut c_void);
+    #[link_name = "blosc2_vldecompress_ctx"]
+    fn c_blosc2_vldecompress_ctx(
+        context: *mut c_void,
+        src: *const c_void,
+        srcsize: i32,
+        dests: *mut *mut c_void,
+        destsizes: *mut i32,
+        maxblocks: i32,
+    ) -> i32;
+    #[link_name = "blosc2_vldecompress_block_ctx"]
+    fn c_blosc2_vldecompress_block_ctx(
+        context: *mut c_void,
+        src: *const c_void,
+        srcsize: i32,
+        nblock: i32,
+        dest: *mut *mut u8,
+        destsize: *mut i32,
+    ) -> i32;
+    fn free(ptr: *mut c_void);
+}
+
+/// Process-wide default codec used by the Blosc1 API (`blosc1_compress`).
+/// Mirrors C-Blosc2's signed `g_compressor` state, including the historical
+/// `-1` value left by `blosc1_set_compressor` for an unknown name.
+static GLOBAL_COMPRESSOR: AtomicI32 = AtomicI32::new(BLOSC_BLOSCLZ as i32);
+
+/// Process-wide override blocksize. 0 means "automatic". Mirrors `g_force_blocksize`.
+static GLOBAL_BLOCKSIZE: AtomicI32 = AtomicI32::new(0);
+
+/// Process-wide splitmode. Mirrors `g_splitmode`.
+static GLOBAL_SPLITMODE: AtomicI32 = AtomicI32::new(BLOSC_FORWARD_COMPAT_SPLIT);
+
+/// Process-wide thread count used by the Blosc1 API. Mirrors `g_nthreads`.
+static GLOBAL_NTHREADS: AtomicI16 = AtomicI16::new(1);
+
+/// Whether to prepend a delta filter in the Blosc1 API pipeline. Mirrors `g_delta`.
+static GLOBAL_DELTA: AtomicBool = AtomicBool::new(false);
+
+static THREAD_POOLS: OnceLock<Mutex<HashMap<i16, Arc<rayon::ThreadPool>>>> = OnceLock::new();
+const MEMCPY_PARALLEL_MIN_BYTES: usize = 8 * 1024 * 1024;
+const MEMCPY_PARALLEL_MIN_BYTES_PER_THREAD: usize = 2 * 1024 * 1024;
+
+type CompressScratch = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+
+thread_local! {
+    static DECOMPRESS_SCRATCH: RefCell<(Vec<u8>, Vec<u8>)> =
+        const { RefCell::new((Vec::new(), Vec::new())) };
+    static COMPRESS_SCRATCH: RefCell<CompressScratch> =
+        const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
+}
+
+/// Access the lazily-initialized map of cached rayon thread pools keyed by thread count.
+fn thread_pools() -> &'static Mutex<HashMap<i16, Arc<rayon::ThreadPool>>> {
+    THREAD_POOLS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn free_cached_resources() {
+    if let Some(pools) = THREAD_POOLS.get() {
+        pools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+}
+
+/// Return a cached rayon thread pool sized for `nthreads`, or `None` when serial execution suffices.
+fn thread_pool_for(nthreads: i16) -> Option<Arc<rayon::ThreadPool>> {
+    if nthreads <= 1 {
+        return None;
+    }
+
+    {
+        let pools = thread_pools()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pool) = pools.get(&nthreads) {
+            return Some(Arc::clone(pool));
+        }
+    }
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(nthreads as usize)
+        .build()
+        .ok()
+        .map(Arc::new)?;
+
+    let mut pools = thread_pools()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = pools.entry(nthreads).or_insert_with(|| Arc::clone(&pool));
+    Some(Arc::clone(entry))
+}
+
+fn effective_nthreads(requested: i16, jobs: usize) -> i16 {
+    if requested <= 1 || jobs <= 1 {
+        return 1;
+    }
+    let available = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(jobs);
+    requested
+        .min(jobs.min(available).min(i16::MAX as usize) as i16)
+        .max(1)
+}
+
+fn memcpy_parallel_threads(nbytes: usize, requested: i16) -> i16 {
+    if nbytes < MEMCPY_PARALLEL_MIN_BYTES {
+        return 1;
+    }
+    let useful_jobs = nbytes / MEMCPY_PARALLEL_MIN_BYTES_PER_THREAD;
+    effective_nthreads(requested, useful_jobs)
+}
+
+/// Heuristic: whether copying a memcpyed chunk of `nbytes` is worth parallelizing across `nthreads`.
+fn should_parallelize_memcpyed(nbytes: usize, nthreads: i16) -> bool {
+    let threads = memcpy_parallel_threads(nbytes, nthreads);
+    if threads <= 1 {
+        return false;
+    }
+    nbytes.div_ceil(threads as usize) >= MEMCPY_PARALLEL_MIN_BYTES_PER_THREAD
+}
+
+/// Map a codec numeric code to its canonical lowercase name.
+fn compressor_code_to_name(code: u8) -> Option<&'static str> {
+    match code {
+        BLOSC_BLOSCLZ => Some("blosclz"),
+        BLOSC_LZ4 => Some("lz4"),
+        BLOSC_LZ4HC => Some("lz4hc"),
+        BLOSC_ZLIB => Some("zlib"),
+        BLOSC_ZSTD => Some("zstd"),
+        _ => None,
+    }
+}
+
+/// Map a built-in compressor code to its canonical C-Blosc2 name.
+pub fn blosc2_compcode_to_compname(code: u8) -> Option<&'static str> {
+    compressor_code_to_name(code).or_else(|| codecs::registered_codec_name(code))
+}
+
+/// C-return variant for [`blosc2_compcode_to_compname`].
+pub fn blosc2_compcode_to_compname_c(code: u8) -> (i32, Option<&'static str>) {
+    match blosc2_compcode_to_compname(code) {
+        Some(name) => (i32::from(code), Some(name)),
+        None if code >= BLOSC_LAST_CODEC => (i32::from(code), None),
+        None => (-1, None),
+    }
+}
+
+/// C-return variant for signed C `int` compressor codes.
+pub fn blosc2_compcode_to_compname_int_c(code: i32) -> (i32, Option<&'static str>) {
+    let code_u8 = match u8::try_from(code) {
+        Ok(code) => code,
+        Err(_) => return (-1, None),
+    };
+    blosc2_compcode_to_compname_c(code_u8)
+}
+
+/// Map a canonical C-Blosc2 compressor name to its code.
+pub fn blosc2_compname_to_compcode(name: &str) -> Option<u8> {
+    match name {
+        "blosclz" => Some(BLOSC_BLOSCLZ),
+        "lz4" => Some(BLOSC_LZ4),
+        "lz4hc" => Some(BLOSC_LZ4HC),
+        "zlib" => Some(BLOSC_ZLIB),
+        "zstd" => Some(BLOSC_ZSTD),
+        _ => codecs::registered_codec_code(name),
+    }
+}
+
+/// C-return variant for [`blosc2_compname_to_compcode`].
+pub fn blosc2_compname_to_compcode_c(name: &str) -> i32 {
+    blosc2_compname_to_compcode(name)
+        .map(i32::from)
+        .unwrap_or(-1)
+}
+
+/// Return the built-in compressor names in C-Blosc2 comma-separated list order.
+pub fn blosc2_list_compressors() -> &'static str {
+    "blosclz,lz4,lz4hc,zlib,zstd"
+}
+
+fn compformat_to_complib_name(compformat: u8) -> Option<&'static str> {
+    match compformat {
+        BLOSC_BLOSCLZ_FORMAT => Some("BloscLZ"),
+        BLOSC_LZ4_FORMAT => Some("LZ4"),
+        BLOSC_ZLIB_FORMAT => Some("Zlib"),
+        BLOSC_ZSTD_FORMAT => Some("Zstd"),
+        _ => codecs::registered_codec_name_by_complib(compformat),
+    }
+}
+
+fn codec_version_for_header(compcode: u8) -> u8 {
+    codecs::registered_codec_version(compcode).unwrap_or_else(|| compcode_to_version(compcode))
+}
+
+fn unsupported_global_codec_error(compcode: u8) -> Option<&'static str> {
+    if codecs::is_known_zfp_codec(compcode) && !codecs::is_static_global_codec_enabled(compcode) {
+        Some("ZFP plugin codecs are not supported")
+    } else if codecs::is_known_global_codec(compcode)
+        && !codecs::is_static_global_codec_enabled(compcode)
+    {
+        Some("Global plugin codec is not supported")
+    } else {
+        None
+    }
+}
+
+fn unsupported_global_filter_error(filter: u8) -> Option<&'static str> {
+    if filters::is_known_global_filter(filter) && !filters::is_static_global_filter_enabled(filter)
+    {
+        Some("Global plugin filter is not supported")
+    } else {
+        None
+    }
+}
+
+fn supported_core_or_static_codec(compcode: u8) -> bool {
+    matches!(
+        compcode,
+        BLOSC_BLOSCLZ | BLOSC_LZ4 | BLOSC_LZ4HC | BLOSC_ZLIB | BLOSC_ZSTD
+    ) || codecs::is_static_global_codec_enabled(compcode)
+}
+
+fn unsupported_global_filter_for_cparams(filter: u8, cparams: &CParams) -> Option<&'static str> {
+    if filters::global_filter_requires_b2nd_metadata(filter) && cparams.b2nd_metalayer.is_none() {
+        Some("Filter pipeline failed")
+    } else {
+        unsupported_global_filter_error(filter)
+    }
+}
+
+/// Return the bundled C-Blosc2-compatible version string.
+pub fn blosc2_get_version_string() -> &'static str {
+    "3.0.0.dev"
+}
+
+/// Return the compression library code, library name, and library version for a compressor.
+pub fn blosc2_get_complib_info(compname: &str) -> Option<(u8, &'static str, &'static str)> {
+    let (code, name, version) = match compname {
+        "blosclz" => (BLOSC_BLOSCLZ_FORMAT, "BloscLZ", "2.5.3"),
+        "lz4" | "lz4hc" => (BLOSC_LZ4_FORMAT, "LZ4", "1.10.0"),
+        "zlib" => (BLOSC_ZLIB_FORMAT, "Zlib", "2.0.7"),
+        "zstd" => (BLOSC_ZSTD_FORMAT, "Zstd", "1.5.7"),
+        _ => return codecs::registered_codec_complib_info(compname),
+    };
+    Some((code, name, version))
+}
+
+/// Set the process-wide default codec used by `blosc1_compress` by name.
+/// Returns the selected codec code, or an error if the name is unknown.
+///
+/// Recognized names: `blosclz`, `lz4`, `lz4hc`, `zlib`, `zstd`.
+pub fn blosc1_set_compressor(name: &str) -> Result<u8, &'static str> {
+    let Some(code) = blosc2_compname_to_compcode(name) else {
+        GLOBAL_COMPRESSOR.store(-1, Ordering::Relaxed);
+        return Err("Unrecognized compressor name");
+    };
+    if code >= BLOSC_LAST_CODEC {
+        return Err("Unsupported Blosc1 compressor code");
+    }
+    GLOBAL_COMPRESSOR.store(i32::from(code), Ordering::Relaxed);
+    Ok(code)
+}
+
+/// C-return variant for [`blosc1_set_compressor`].
+pub fn blosc1_set_compressor_c(name: &str) -> i32 {
+    match blosc2_compname_to_compcode(name) {
+        Some(code) if code >= BLOSC_LAST_CODEC => BLOSC2_ERROR_CODEC_SUPPORT,
+        Some(code) => {
+            GLOBAL_COMPRESSOR.store(i32::from(code), Ordering::Relaxed);
+            i32::from(code)
+        }
+        None => {
+            GLOBAL_COMPRESSOR.store(-1, Ordering::Relaxed);
+            -1
+        }
+    }
+}
+
+/// Blosc1 compatibility C-return alias for [`blosc1_set_compressor_c`].
+pub use self::blosc1_set_compressor_c as blosc_set_compressor_c;
+
+/// Set the process-wide default codec by numeric code. Returns the previous code.
+pub fn blosc1_set_compressor_code(code: u8) -> u8 {
+    GLOBAL_COMPRESSOR.swap(i32::from(code), Ordering::Relaxed) as u8
+}
+
+/// Get the process-wide default codec currently used by `blosc1_compress`.
+/// Mirrors C `blosc1_get_compressor`: invalid global compressor state is NULL.
+pub fn blosc1_get_compressor() -> Option<&'static str> {
+    let code = GLOBAL_COMPRESSOR.load(Ordering::Relaxed);
+    blosc2_compcode_to_compname_int_c(code).1
+}
+
+/// Ergonomic string-returning variant of [`blosc1_get_compressor`].
+pub fn blosc1_get_compressor_or_unknown() -> &'static str {
+    blosc1_get_compressor().unwrap_or("unknown")
+}
+
+/// Get the current process-wide compressor code.
+pub fn blosc1_get_compressor_code() -> u8 {
+    GLOBAL_COMPRESSOR.load(Ordering::Relaxed) as u8
+}
+
+fn blosc1_get_compressor_code_i32() -> i32 {
+    GLOBAL_COMPRESSOR.load(Ordering::Relaxed)
+}
+
+/// Blosc1-style getitem adapter. Mirrors C `blosc1_getitem`, returning bytes
+/// written or a negative `BLOSC2_ERROR_*` code.
+pub fn blosc1_getitem(chunk: &[u8], start: i32, nitems: i32, dest: &mut [u8]) -> i32 {
+    let chunk = match checked_c_declared_chunk(chunk, i32::MAX) {
+        Ok(chunk) => chunk,
+        Err(code) => return code,
+    };
+    getitem_c(chunk, start, nitems, dest)
+}
+
+// Blosc1 compatibility aliases matching C-Blosc2's `BLOSC1_COMPAT` macro names.
+pub use self::blosc1_cbuffer_metainfo as blosc_cbuffer_metainfo;
+pub use self::blosc1_cbuffer_sizes as blosc_cbuffer_sizes;
+pub use self::blosc1_cbuffer_validate as blosc_cbuffer_validate;
+pub use self::blosc1_compress as blosc_compress;
+pub use self::blosc1_decompress as blosc_decompress;
+pub use self::blosc1_get_blocksize as blosc_get_blocksize;
+pub use self::blosc1_get_compressor as blosc_get_compressor;
+pub use self::blosc1_getitem as blosc_getitem;
+pub use self::blosc1_set_blocksize as blosc_set_blocksize;
+pub use self::blosc1_set_compressor_c as blosc_set_compressor;
+pub use self::blosc1_set_splitmode as blosc_set_splitmode;
+pub use self::blosc2_cbuffer_complib as blosc_cbuffer_complib;
+pub use self::blosc2_compcode_to_compname as blosc_compcode_to_compname;
+pub use self::blosc2_compname_to_compcode as blosc_compname_to_compcode;
+pub use self::blosc2_get_complib_info as blosc_get_complib_info;
+pub use self::blosc2_get_nthreads as blosc_get_nthreads;
+pub use self::blosc2_get_version_string as blosc_get_version_string;
+pub use self::blosc2_list_compressors as blosc_list_compressors;
+pub use self::blosc2_set_nthreads as blosc_set_nthreads;
+pub use self::cbuffer_versions_c as blosc_cbuffer_versions;
+
+/// Force a specific blocksize for `blosc1_compress`. Pass 0 to restore automatic sizing.
+pub fn blosc1_set_blocksize(blocksize: i32) {
+    GLOBAL_BLOCKSIZE.store(blocksize, Ordering::Relaxed);
+}
+
+/// Get the forced blocksize; 0 means automatic. Mirrors `blosc1_get_blocksize`.
+pub fn blosc1_get_blocksize() -> i32 {
+    GLOBAL_BLOCKSIZE.load(Ordering::Relaxed)
+}
+
+/// Set the splitmode used by `blosc1_compress`.
+/// Valid values: `BLOSC_ALWAYS_SPLIT`, `BLOSC_NEVER_SPLIT`, `BLOSC_AUTO_SPLIT`,
+/// `BLOSC_FORWARD_COMPAT_SPLIT`. Mirrors `blosc1_set_splitmode`.
+pub fn blosc1_set_splitmode(splitmode: i32) {
+    GLOBAL_SPLITMODE.store(splitmode, Ordering::Relaxed);
+}
+
+/// Get the current splitmode. Mirrors `blosc1_get_splitmode`.
+pub fn blosc1_get_splitmode() -> i32 {
+    GLOBAL_SPLITMODE.load(Ordering::Relaxed)
+}
+
+/// Set the number of threads used by `blosc1_compress`.
+///
+/// Mirrors `blosc2_set_nthreads`, including its nonpositive-count transition
+/// behavior through C's `check_nthreads`.
+pub fn blosc2_set_nthreads(nthreads: i16) -> i16 {
+    let previous = GLOBAL_NTHREADS.load(Ordering::Relaxed);
+    if nthreads != previous {
+        GLOBAL_NTHREADS.store(nthreads, Ordering::Relaxed);
+        if previous <= 0 || nthreads < 0 {
+            return BLOSC2_ERROR_INVALID_PARAM as i16;
+        }
+    }
+    previous
+}
+
+/// Get the current thread count used by `blosc1_compress`. Mirrors `blosc2_get_nthreads`.
+pub fn blosc2_get_nthreads() -> i16 {
+    GLOBAL_NTHREADS.load(Ordering::Relaxed)
+}
+
+/// Enable or disable the delta filter for `blosc1_compress`.
+pub fn blosc2_set_delta_enabled(enabled: bool) {
+    GLOBAL_DELTA.store(enabled, Ordering::Relaxed);
+}
+
+/// C-style delta setter. Any nonzero value enables delta.
+pub fn blosc2_set_delta(dodelta: i32) {
+    blosc2_set_delta_enabled(dodelta != 0);
+}
+
+/// Whether the delta filter is currently enabled.
+pub fn blosc2_get_delta() -> bool {
+    GLOBAL_DELTA.load(Ordering::Relaxed)
+}
+
+fn parse_c_strtol_prefix(value: &str) -> i64 {
+    let bytes = value.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+
+    let mut sign = 1i64;
+    if idx < bytes.len() {
+        match bytes[idx] {
+            b'-' => {
+                sign = -1;
+                idx += 1;
+            }
+            b'+' => idx += 1,
+            _ => {}
+        }
+    }
+
+    let mut parsed = 0i64;
+    let mut saw_digit = false;
+    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+        saw_digit = true;
+        let digit = (bytes[idx] - b'0') as i64;
+        parsed = parsed.saturating_mul(10).saturating_add(digit);
+        idx += 1;
+    }
+
+    if saw_digit {
+        parsed.saturating_mul(sign)
+    } else {
+        0
+    }
+}
+
+/// Apply the `BLOSC_*` environment-variable overrides documented by C-Blosc2.
+/// Values are only overwritten when the corresponding env var is present and
+/// parses successfully. Range validation is left to the compression setup, as
+/// in C-Blosc2.
+///
+/// Some env vars mutate process-wide state via the public setter functions
+/// (matching C's `blosc2_compress`), so calling this has durable side effects.
+fn blosc_env_compressor_code(name: &str) -> Result<u8, &'static str> {
+    match blosc2_compname_to_compcode(name) {
+        Some(code) if code < BLOSC_LAST_CODEC => Ok(code),
+        Some(_) => Err("Unsupported Blosc1 compressor code"),
+        None => Err("Unsupported Blosc1 compressor code"),
+    }
+}
+
+fn blosc_context_env_compressor_code(name: &str) -> Result<u8, &'static str> {
+    match blosc2_compname_to_compcode(name) {
+        Some(code) if code < BLOSC_LAST_CODEC => Ok(code),
+        Some(_) => Err("Unsupported Blosc1 compressor code"),
+        // C `blosc2_create_cctx` assigns the `-1` result from
+        // `blosc2_compname_to_compcode` into the context. `blosc2_ctx_get_cparams`
+        // exposes that through the uint8_t cparams field as 255.
+        None => Ok(u8::MAX),
+    }
+}
+
+fn apply_blosc_env_overrides(
+    clevel: &mut i32,
+    doshuffle: &mut u8,
+    typesize: &mut i32,
+    compcode: &mut i32,
+) -> Result<(), &'static str> {
+    if let Ok(v) = std::env::var("BLOSC_CLEVEL") {
+        let parsed = parse_c_strtol_prefix(&v);
+        if parsed >= 0 {
+            *clevel = parsed.min(i32::MAX as i64) as i32;
+        }
+    }
+    if let Ok(v) = std::env::var("BLOSC_SHUFFLE") {
+        match v.as_str() {
+            "NOSHUFFLE" => *doshuffle = BLOSC_NOFILTER,
+            "SHUFFLE" => *doshuffle = BLOSC_SHUFFLE,
+            "BITSHUFFLE" => *doshuffle = BLOSC_BITSHUFFLE,
+            _ => {}
+        }
+    }
+    if let Ok(v) = std::env::var("BLOSC_DELTA") {
+        match v.as_str() {
+            "1" => blosc2_set_delta(1),
+            "0" => blosc2_set_delta(0),
+            _ => {}
+        }
+    }
+    if let Ok(v) = std::env::var("BLOSC_TYPESIZE") {
+        let parsed = parse_c_strtol_prefix(&v);
+        if parsed > 0 {
+            *typesize = parsed as i32;
+        }
+    }
+    if let Ok(v) = std::env::var("BLOSC_COMPRESSOR") {
+        // Match C semantics: BLOSC_COMPRESSOR mutates the process-wide compressor
+        // (via blosc1_set_compressor) and the new value is what gets used.
+        let _ = blosc_env_compressor_code(&v);
+        let _ = blosc1_set_compressor_c(&v);
+        *compcode = blosc1_get_compressor_code_i32();
+    }
+    if let Ok(v) = std::env::var("BLOSC_BLOCKSIZE") {
+        let parsed = parse_c_strtol_prefix(&v);
+        if parsed > 0 {
+            blosc1_set_blocksize(parsed as i32);
+        }
+    }
+    if let Ok(v) = std::env::var("BLOSC_NTHREADS") {
+        let parsed = parse_c_strtol_prefix(&v);
+        if parsed > 0 {
+            let _ = blosc2_set_nthreads(parsed as i16);
+        }
+    }
+    if let Ok(v) = std::env::var("BLOSC_SPLITMODE") {
+        let splitmode = match v.as_str() {
+            "ALWAYS" => Some(BLOSC_ALWAYS_SPLIT),
+            "NEVER" => Some(BLOSC_NEVER_SPLIT),
+            "AUTO" => Some(BLOSC_AUTO_SPLIT),
+            "FORWARD_COMPAT" => Some(BLOSC_FORWARD_COMPAT_SPLIT),
+            _ => None,
+        };
+        if let Some(sm) = splitmode {
+            blosc1_set_splitmode(sm);
+        }
+    }
+    // Rust compression is already lock-free from the Blosc1 wrapper's perspective,
+    // so `BLOSC_NOLOCK` is accepted as a no-op compatibility knob.
+    let _ = std::env::var("BLOSC_NOLOCK");
+    Ok(())
+}
+
+/// Apply the `BLOSC_*` environment-variable overrides honored by `blosc1_decompress`.
+/// Returns the resulting thread count (defaults to the process-wide value).
+fn apply_blosc_decompress_env_overrides() -> Result<i16, &'static str> {
+    if let Ok(v) = std::env::var("BLOSC_NTHREADS") {
+        let parsed = parse_c_strtol_prefix(&v);
+        if parsed <= 0 || parsed > i16::MAX as i64 {
+            return Err("Invalid thread count");
+        }
+        if blosc2_set_nthreads(parsed as i16) < 0 {
+            return Err("Invalid thread count");
+        }
+    }
+    // Rust decompression does not route through a process-global lock, so
+    // `BLOSC_NOLOCK` is a no-op compatibility knob here too.
+    let _ = std::env::var("BLOSC_NOLOCK");
+    Ok(blosc2_get_nthreads())
+}
+
+/// Parameters passed to a user-supplied prefilter callback.
+///
+/// A prefilter runs once per block, ahead of the standard filter pipeline,
+/// and writes its transformed output into `output`. Returning a non-zero
+/// status aborts compression unless `output_is_disposable` is set.
+#[derive(Debug)]
+pub struct PrefilterParams<'a> {
+    /// Opaque user-supplied data passed back into the callback.
+    pub user_data: usize,
+    /// Input block bytes.
+    pub input: &'a [u8],
+    /// Destination buffer for the transformed block.
+    pub output: &'a mut [u8],
+    /// Size in bytes of `output`.
+    pub output_size: i32,
+    /// Typesize the prefilter reports for the produced data.
+    pub output_typesize: i32,
+    /// Byte offset of the current block within the uncompressed chunk.
+    pub output_offset: i32,
+    /// Chunk index when invoked from a super-chunk, or `-1` for stand-alone chunks.
+    pub nchunk: i64,
+    /// Index of the current block within the chunk.
+    pub nblock: i32,
+    /// Worker thread id, or `0` in serial execution.
+    pub tid: i32,
+    /// When true, the engine may discard `output` if the callback fails.
+    pub output_is_disposable: bool,
+}
+
+/// Parameters passed to a user-supplied postfilter callback.
+///
+/// A postfilter runs once per block after the backward filter pipeline,
+/// before the data is delivered to the caller.
+#[derive(Debug)]
+pub struct PostfilterParams<'a> {
+    /// Opaque user-supplied data passed back into the callback.
+    pub user_data: usize,
+    /// Input bytes produced by the filter pipeline.
+    pub input: &'a [u8],
+    /// Destination buffer for the postfilter output.
+    pub output: &'a mut [u8],
+    /// Size in bytes of `input`/`output`.
+    pub size: i32,
+    /// Logical typesize of the data.
+    pub typesize: i32,
+    /// Byte offset of the current block within the uncompressed chunk.
+    pub offset: i32,
+    /// Chunk index when invoked from a super-chunk, or `-1` for stand-alone chunks.
+    pub nchunk: i64,
+    /// Index of the current block within the chunk.
+    pub nblock: i32,
+    /// Worker thread id, or `0` in serial execution.
+    pub tid: i32,
+}
+
+/// Function pointer type for a prefilter callback. A return of `0` indicates success.
+pub type PrefilterFn = for<'a> fn(&mut PrefilterParams<'a>) -> i32;
+/// Function pointer type for a postfilter callback. A return of `0` indicates success.
+pub type PostfilterFn = for<'a> fn(&mut PostfilterParams<'a>) -> i32;
+
+/// Run `op` on the cached rayon thread pool for `nthreads`; falls back to serial execution when `nthreads <= 1`.
+pub(crate) fn with_thread_pool<T: Send>(nthreads: i16, op: impl FnOnce() -> T + Send) -> T {
+    if nthreads <= 1 {
+        return op();
+    }
+    match thread_pool_for(nthreads) {
+        Some(pool) => pool.install(op),
+        None => op(),
+    }
+}
+
+/// Grow `buf` to exactly `len`, zero-filling any new bytes.
+#[inline]
+fn ensure_scratch_len(buf: &mut Vec<u8>, len: usize) {
+    buf.resize(len, 0);
+}
+
+/// Grow `buf` to at least `len` without initializing the new bytes; callers must overwrite before reading.
+#[inline]
+fn ensure_scratch_len_uninit(buf: &mut Vec<u8>, len: usize) {
+    if len > buf.len() {
+        if len > buf.capacity() {
+            buf.reserve(len - buf.len());
+        }
+        unsafe {
+            buf.set_len(len);
+        }
+    }
+}
+
+/// Allocate a `Vec<u8>` of length `len` with uninitialized contents.
+#[allow(clippy::uninit_vec)]
+fn uninit_vec(len: usize) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(len);
+    unsafe {
+        // SAFETY: callers pass this buffer to decompression routines that write
+        // every byte before any successful return exposes it.
+        buf.set_len(len);
+    }
+    buf
+}
+
+fn decompression_output_buffer(len: usize, zeroed: bool) -> Result<Vec<u8>, &'static str> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| "Output allocation failed")?;
+    if zeroed {
+        buf.resize(len, 0);
+    } else {
+        unsafe {
+            // SAFETY: the decompression path writes every byte before exposing
+            // the buffer on success. Callers request zeroed buffers for paths
+            // that may intentionally leave bytes untouched.
+            buf.set_len(len);
+        }
+    }
+    Ok(buf)
+}
+
+/// Borrow two thread-local scratch buffers of `blocksize` bytes for the duration of `f`.
+fn with_decompress_scratch<T>(blocksize: usize, f: impl FnOnce(&mut [u8], &mut [u8]) -> T) -> T {
+    DECOMPRESS_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        ensure_scratch_len(&mut scratch.0, blocksize);
+        ensure_scratch_len(&mut scratch.1, blocksize);
+        let (scratch1, scratch2) = &mut *scratch;
+        f(&mut scratch1[..blocksize], &mut scratch2[..blocksize])
+    })
+}
+
+/// Borrow four thread-local scratch buffers (sized for `blocksize`) for the duration of `f`.
+fn with_compress_scratch<T>(
+    blocksize: usize,
+    f: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>, &mut Vec<u8>, &mut Vec<u8>) -> T,
+) -> T {
+    COMPRESS_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let (buf1, buf2, compress_buf, prefilter_buf) = &mut *scratch;
+        if buf1.len() < blocksize {
+            buf1.resize(blocksize, 0);
+        }
+        if buf2.len() < blocksize {
+            buf2.resize(blocksize, 0);
+        }
+        let min_compress_buf = blocksize + (blocksize / 255) + 64;
+        ensure_scratch_len_uninit(compress_buf, min_compress_buf);
+        f(buf1, buf2, compress_buf, prefilter_buf)
+    })
+}
+
+/// Compression parameters.
+#[derive(Debug, Clone)]
+pub struct CParams {
+    /// Codec identifier, such as `BLOSC_LZ4` or `BLOSC_ZSTD`.
+    pub compcode: u8,
+    /// Per-codec metadata byte stored in the extended chunk header.
+    pub compcode_meta: u8,
+    /// Compression level from 0 to 9.
+    pub clevel: u8,
+    /// Logical element size in bytes. Filters such as shuffle operate over this size.
+    pub typesize: i32,
+    /// Block size in bytes. Use 0 for automatic sizing.
+    pub blocksize: i32, // 0 = automatic
+    /// Stream split mode, such as `BLOSC_FORWARD_COMPAT_SPLIT`.
+    pub splitmode: i32,
+    /// Filter pipeline codes. The last position is commonly used for the primary filter.
+    pub filters: [u8; BLOSC2_MAX_FILTERS],
+    /// Per-filter metadata bytes.
+    pub filters_meta: [u8; BLOSC2_MAX_FILTERS],
+    /// Train and embed a per-chunk codec dictionary when supported.
+    pub use_dict: bool,
+    /// Number of worker threads for block-parallel compression.
+    pub nthreads: i16,
+    /// Logical super-chunk index exposed to prefilter callbacks. `-1` means standalone chunk.
+    pub nchunk: i64,
+    /// Opaque pointer-sized schunk handle exposed to C-compatible plugin callbacks.
+    pub schunk: usize,
+    /// Opaque codec-specific parameters exposed as `blosc2_cparams.codec_params`.
+    pub codec_params: usize,
+    /// Whether codec instrumentation is requested. Exposed as `blosc2_cparams.instr_codec`.
+    pub instr_codec: bool,
+    /// Raw `b2nd` metalayer payload exposed to B2ND-aware plugin callbacks.
+    pub b2nd_metalayer: Option<Vec<u8>>,
+    /// Optional prefilter hook applied before the standard filter pipeline.
+    pub prefilter: Option<PrefilterFn>,
+    /// User data pointer exposed to `prefilter`.
+    pub prefilter_user_data: usize,
+    /// Output typesize reported to `prefilter`. `0` means use the input typesize.
+    pub prefilter_output_typesize: i32,
+    /// Whether the prefilter output may be discarded when the callback returns non-zero.
+    pub prefilter_output_is_disposable: bool,
+}
+
+impl Default for CParams {
+    fn default() -> Self {
+        CParams {
+            compcode: BLOSC_BLOSCLZ,
+            compcode_meta: 0,
+            clevel: 5,
+            typesize: 8,
+            blocksize: 0,
+            splitmode: BLOSC_FORWARD_COMPAT_SPLIT,
+            filters: [0, 0, 0, 0, 0, BLOSC_SHUFFLE],
+            filters_meta: [0; BLOSC2_MAX_FILTERS],
+            use_dict: false,
+            nthreads: 1,
+            nchunk: -1,
+            schunk: 0,
+            codec_params: 0,
+            instr_codec: false,
+            b2nd_metalayer: None,
+            prefilter: None,
+            prefilter_user_data: 0,
+            prefilter_output_typesize: 0,
+            prefilter_output_is_disposable: false,
+        }
+    }
+}
+
+/// C-name alias returning default compression parameters.
+pub fn blosc2_get_blosc2_cparams_defaults() -> CParams {
+    CParams::default()
+}
+
+/// Decompression parameters.
+#[derive(Debug, Clone)]
+pub struct DParams {
+    /// Number of worker threads for block-parallel decompression.
+    pub nthreads: i16,
+    /// Optional postfilter hook applied after the backward filter pipeline.
+    pub postfilter: Option<PostfilterFn>,
+    /// User data pointer exposed to `postfilter`.
+    pub postfilter_user_data: usize,
+    /// Logical typesize reported to `postfilter`.
+    pub typesize: i32,
+    /// Logical super-chunk index exposed to postfilter callbacks. `-1` means standalone chunk.
+    pub nchunk: i64,
+    /// Opaque pointer-sized schunk handle exposed to C-compatible plugin callbacks.
+    pub schunk: usize,
+    /// Raw `b2nd` metalayer payload exposed to B2ND-aware plugin callbacks.
+    pub b2nd_metalayer: Option<Vec<u8>>,
+    /// Optional per-block mask. `true` means skip decompression for that block.
+    pub block_maskout: Option<Vec<bool>>,
+}
+
+impl Default for DParams {
+    fn default() -> Self {
+        DParams {
+            nthreads: 1,
+            postfilter: None,
+            postfilter_user_data: 0,
+            typesize: 8,
+            nchunk: -1,
+            schunk: 0,
+            b2nd_metalayer: None,
+            block_maskout: None,
+        }
+    }
+}
+
+/// C-name alias returning default decompression parameters.
+pub fn blosc2_get_blosc2_dparams_defaults() -> DParams {
+    DParams::default()
+}
+
+fn filter_cparams_context(cparams: &CParams, blocksize: i32) -> filters::FilterCParamsContext {
+    filters::FilterCParamsContext {
+        compcode: cparams.compcode,
+        compcode_meta: cparams.compcode_meta,
+        clevel: cparams.clevel,
+        use_dict: cparams.use_dict,
+        typesize: cparams.typesize,
+        blocksize,
+        splitmode: cparams.splitmode,
+        filters: cparams.filters,
+        filters_meta: cparams.filters_meta,
+        nthreads: cparams.nthreads,
+        nchunk: cparams.nchunk,
+        user_data: cparams.prefilter_user_data,
+        preparams: cparams.prefilter_user_data,
+        tuner_id: 0,
+        instr_codec: cparams.instr_codec,
+        codec_params: cparams.codec_params,
+    }
+}
+
+fn filter_dparams_context(dparams: &DParams) -> filters::FilterDParamsContext {
+    filters::FilterDParamsContext {
+        nthreads: dparams.nthreads,
+        typesize: dparams.typesize,
+        nchunk: dparams.nchunk,
+        user_data: dparams.postfilter_user_data,
+        postparams: dparams.postfilter_user_data,
+    }
+}
+
+fn codec_cparams_context(cparams: &CParams, blocksize: i32) -> codecs::CodecCParamsContext {
+    codecs::CodecCParamsContext {
+        compcode: cparams.compcode,
+        compcode_meta: cparams.compcode_meta,
+        clevel: cparams.clevel,
+        use_dict: if cparams.use_dict { 1 } else { 0 },
+        typesize: cparams.typesize,
+        blocksize,
+        splitmode: cparams.splitmode,
+        filters: cparams.filters,
+        filters_meta: cparams.filters_meta,
+        nthreads: cparams.nthreads,
+        nchunk: cparams.nchunk,
+        user_data: 0,
+        instr_codec: cparams.instr_codec,
+        codec_params: cparams.codec_params,
+    }
+}
+
+fn codec_dparams_context(dparams: &DParams) -> codecs::CodecDParamsContext {
+    codecs::CodecDParamsContext {
+        nthreads: dparams.nthreads,
+        typesize: dparams.typesize,
+        nchunk: dparams.nchunk,
+        user_data: 0,
+    }
+}
+
+fn apply_context_env_to_cparams(mut cparams: CParams) -> Result<CParams, &'static str> {
+    if let Ok(v) = std::env::var("BLOSC_CLEVEL") {
+        let parsed = parse_c_strtol_prefix(&v);
+        if parsed >= 0 {
+            cparams.clevel = parsed.min(u8::MAX as i64) as u8;
+        }
+    }
+    if let Ok(v) = std::env::var("BLOSC_TYPESIZE") {
+        let parsed = parse_c_strtol_prefix(&v);
+        if parsed > 0 && parsed <= i32::MAX as i64 {
+            cparams.typesize = parsed as i32;
+        }
+    }
+    if let Ok(v) = std::env::var("BLOSC_COMPRESSOR") {
+        cparams.compcode = blosc_context_env_compressor_code(&v)?;
+    }
+    if let Ok(v) = std::env::var("BLOSC_SHUFFLE") {
+        match v.as_str() {
+            "NOSHUFFLE" => cparams.filters[BLOSC2_MAX_FILTERS - 1] = BLOSC_NOFILTER,
+            "SHUFFLE" if cparams.typesize > 1 => {
+                cparams.filters[BLOSC2_MAX_FILTERS - 1] = BLOSC_SHUFFLE;
+            }
+            "BITSHUFFLE" => cparams.filters[BLOSC2_MAX_FILTERS - 1] = BLOSC_BITSHUFFLE,
+            _ => {}
+        }
+    }
+    if let Ok(v) = std::env::var("BLOSC_DELTA") {
+        match v.as_str() {
+            "1" => cparams.filters[BLOSC2_MAX_FILTERS - 2] = BLOSC_DELTA,
+            "0" => {}
+            _ => {}
+        }
+    }
+    if let Ok(v) = std::env::var("BLOSC_BLOCKSIZE") {
+        let parsed = parse_c_strtol_prefix(&v);
+        if parsed > 0 && parsed <= i32::MAX as i64 {
+            cparams.blocksize = parsed as i32;
+        }
+    }
+    if let Ok(v) = std::env::var("BLOSC_NTHREADS") {
+        let parsed = parse_c_strtol_prefix(&v);
+        let cast = parsed as i16;
+        if cast > 0 {
+            cparams.nthreads = cast;
+        }
+    }
+    if let Ok(v) = std::env::var("BLOSC_SPLITMODE") {
+        match v.as_str() {
+            "ALWAYS" => cparams.splitmode = BLOSC_ALWAYS_SPLIT,
+            "NEVER" => cparams.splitmode = BLOSC_NEVER_SPLIT,
+            "AUTO" => cparams.splitmode = BLOSC_AUTO_SPLIT,
+            "FORWARD_COMPAT" => cparams.splitmode = BLOSC_FORWARD_COMPAT_SPLIT,
+            _ => {}
+        }
+    }
+    let _ = std::env::var("BLOSC_NOLOCK");
+    Ok(cparams)
+}
+
+fn apply_context_env_to_dparams(mut dparams: DParams) -> DParams {
+    if let Ok(v) = std::env::var("BLOSC_NTHREADS") {
+        let parsed = parse_c_strtol_prefix(&v);
+        let cast = parsed as i16;
+        if cast > 0 {
+            dparams.nthreads = cast;
+        }
+    }
+    let _ = std::env::var("BLOSC_NOLOCK");
+    dparams
+}
+
+/// Lightweight context wrapper for C-Blosc2-style compression APIs.
+#[derive(Debug, Clone)]
+pub struct CContext {
+    cparams: CParams,
+}
+
+impl CContext {
+    /// Create a compression context holding a copy of `cparams`.
+    pub fn new(cparams: CParams) -> Self {
+        Self {
+            cparams: apply_context_env_to_cparams(cparams).unwrap_or_else(|_| CParams {
+                compcode: BLOSC_LAST_CODEC,
+                ..CParams::default()
+            }),
+        }
+    }
+
+    /// Return the compression parameters associated with this context.
+    pub fn cparams(&self) -> CParams {
+        self.cparams.clone()
+    }
+
+    /// Compress `src` using this context's parameters.
+    pub fn compress_chunk(&self, src: &[u8]) -> Result<Vec<u8>, &'static str> {
+        compress_chunk(src, &self.cparams)
+    }
+
+    /// Backwards-compatible alias for [`CContext::compress_chunk`].
+    pub fn compress(&self, src: &[u8]) -> Result<Vec<u8>, &'static str> {
+        self.compress_chunk(src)
+    }
+
+    /// Compress `src` into caller-provided storage using this context's parameters.
+    pub fn compress_chunk_into(&self, src: &[u8], dest: &mut [u8]) -> Result<usize, &'static str> {
+        let compressed = compress_chunk_with_output_limit(src, &self.cparams, Some(dest.len()))?;
+        if compressed.len() > dest.len() {
+            return Err("Destination too small");
+        }
+        dest[..compressed.len()].copy_from_slice(&compressed);
+        Ok(compressed.len())
+    }
+
+    /// Backwards-compatible alias for [`CContext::compress_chunk_into`].
+    pub fn compress_into(&self, src: &[u8], dest: &mut [u8]) -> Result<usize, &'static str> {
+        self.compress_chunk_into(src, dest)
+    }
+
+    /// Compress independent variable-length blocks using this context's parameters.
+    pub fn compress_vl_blocks(&self, blocks: &[&[u8]]) -> Result<Vec<u8>, &'static str> {
+        compress_vl_blocks(blocks, &self.cparams)
+    }
+
+    /// Backwards-compatible alias for [`CContext::compress_vl_blocks`].
+    pub fn vlcompress(&self, blocks: &[&[u8]]) -> Result<Vec<u8>, &'static str> {
+        self.compress_vl_blocks(blocks)
+    }
+}
+
+impl From<CParams> for CContext {
+    fn from(cparams: CParams) -> Self {
+        Self::new(cparams)
+    }
+}
+
+/// C-name alias for creating a compression context.
+pub fn blosc2_create_cctx(cparams: CParams) -> Result<CContext, &'static str> {
+    validate_cctx_create_filters(&cparams)?;
+    let cparams = apply_context_env_to_cparams(cparams)?;
+    let ctx = CContext { cparams };
+    validate_cctx_create_filters(&ctx.cparams)?;
+    Ok(ctx)
+}
+
+/// C-style status adapter for [`blosc2_create_cctx`].
+pub fn blosc2_create_cctx_c(cparams: CParams) -> (i32, Option<CContext>) {
+    match blosc2_create_cctx(cparams) {
+        Ok(ctx) => (BLOSC2_ERROR_SUCCESS, Some(ctx)),
+        Err(err) => (blosc2_error_code(err), None),
+    }
+}
+
+fn validate_cctx_create_filters(cparams: &CParams) -> Result<(), &'static str> {
+    for &filter in &cparams.filters {
+        if let Some(err) = unsupported_global_filter_error(filter) {
+            return Err(err);
+        }
+        if !is_cctx_create_filter_allowed(filter) {
+            return Err("Unsupported filter");
+        }
+    }
+    Ok(())
+}
+
+fn is_cctx_create_filter_allowed(filter: u8) -> bool {
+    (filter <= BLOSC_FILTER_INT_TRUNC && is_structurally_known_filter(filter))
+        || (BLOSC2_USER_REGISTERED_FILTERS_START..=BLOSC2_USER_REGISTERED_FILTERS_STOP)
+            .contains(&filter)
+}
+
+/// C-style context compression adapter: returns bytes written, zero when the
+/// destination is too small, or a negative `BLOSC2_ERROR_*` code on failure.
+pub fn blosc2_compress_ctx(
+    ctx: &CContext,
+    src: &[u8],
+    srcsize: i32,
+    dest: &mut [u8],
+    destsize: i32,
+) -> i32 {
+    if srcsize < 0 {
+        return BLOSC2_ERROR_INVALID_PARAM;
+    }
+    if destsize < 0 {
+        return BLOSC2_ERROR_MAX_BUFSIZE_EXCEEDED;
+    }
+    let srcsize = srcsize as usize;
+    let destsize = destsize as usize;
+    if srcsize > src.len() || destsize > dest.len() {
+        return BLOSC2_ERROR_INVALID_PARAM;
+    }
+    if destsize < BLOSC2_MAX_OVERHEAD {
+        return BLOSC2_ERROR_MAX_BUFSIZE_EXCEEDED;
+    }
+    match ctx.compress_chunk_into(&src[..srcsize], &mut dest[..destsize]) {
+        Ok(value) => usize_to_c_return(value),
+        Err("Destination too small") => 0,
+        Err(err) => blosc2_error_code(err),
+    }
+}
+
+/// C-style context VL-block compression adapter.
+pub fn blosc2_vlcompress_ctx(
+    ctx: &CContext,
+    blocks: &[&[u8]],
+    dest: &mut [u8],
+    destsize: i32,
+) -> i32 {
+    if destsize < 0 {
+        return BLOSC2_ERROR_MAX_BUFSIZE_EXCEEDED;
+    }
+    let destsize = destsize as usize;
+    if destsize > dest.len() {
+        return BLOSC2_ERROR_INVALID_PARAM;
+    }
+    if destsize < BLOSC2_MAX_OVERHEAD {
+        return BLOSC2_ERROR_MAX_BUFSIZE_EXCEEDED;
+    }
+    match compress_vl_blocks_with_output_limit(blocks, &ctx.cparams, Some(destsize)) {
+        Ok(compressed) => {
+            if compressed.len() > destsize {
+                return 0;
+            }
+            dest[..compressed.len()].copy_from_slice(&compressed);
+            usize_to_c_return(compressed.len())
+        }
+        Err("Destination too small") => 0,
+        Err(err) => blosc2_error_code(err),
+    }
+}
+
+/// C-style VL-block compression adapter with explicit block count and sizes.
+pub fn blosc2_vlcompress_ctx_c(
+    ctx: &CContext,
+    blocks: &[&[u8]],
+    block_sizes: &[i32],
+    nblocks: i32,
+    dest: &mut [u8],
+    destsize: i32,
+) -> i32 {
+    let nblocks = match checked_c_buffer_len(nblocks, blocks.len()) {
+        Ok(nblocks) => nblocks,
+        Err(code) => return code,
+    };
+    if nblocks == 0 {
+        return BLOSC2_ERROR_INVALID_PARAM;
+    }
+    if block_sizes.len() < nblocks {
+        return BLOSC2_ERROR_INVALID_PARAM;
+    }
+    let mut sized_blocks: Vec<Cow<'_, [u8]>> = Vec::with_capacity(nblocks);
+    for (block, &declared_size) in blocks.iter().zip(block_sizes.iter()).take(nblocks) {
+        let declared_size = match usize::try_from(declared_size) {
+            Ok(size) => size,
+            Err(_) => return BLOSC2_ERROR_INVALID_PARAM,
+        };
+        if declared_size == 0 {
+            return BLOSC2_ERROR_INVALID_PARAM;
+        }
+        if declared_size > block.len() {
+            return BLOSC2_ERROR_INVALID_PARAM;
+        }
+        sized_blocks.push(Cow::Borrowed(&block[..declared_size]));
+    }
+    let refs: Vec<&[u8]> = sized_blocks.iter().map(|block| block.as_ref()).collect();
+    blosc2_vlcompress_ctx(ctx, &refs, dest, destsize)
+}
+
+/// Lightweight context wrapper for C-Blosc2-style decompression APIs.
+#[derive(Debug, Clone)]
+pub struct DContext {
+    dparams: DParams,
+    block_maskout: Arc<Mutex<Option<Vec<bool>>>>,
+}
+
+impl DContext {
+    /// Create a decompression context holding a copy of `dparams`.
+    pub fn new(dparams: DParams) -> Self {
+        let mut dparams = apply_context_env_to_dparams(dparams);
+        let block_maskout = dparams.block_maskout.take();
+        Self {
+            dparams,
+            block_maskout: Arc::new(Mutex::new(block_maskout)),
+        }
+    }
+
+    /// Return the decompression parameters associated with this context.
+    pub fn dparams(&self) -> DParams {
+        let mut dparams = self.dparams.clone();
+        dparams.block_maskout = self
+            .block_maskout
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        dparams
+    }
+
+    /// Set a one-shot block maskout for the next chunk decompression.
+    ///
+    /// A `true` entry skips the corresponding block and leaves that output
+    /// range untouched. Decompression still returns the full chunk byte count,
+    /// matching C-Blosc2.
+    /// The mask is consumed by the next [`decompress`](Self::decompress) or
+    /// [`decompress_into`](Self::decompress_into) call, matching C-Blosc2
+    /// context semantics.
+    pub fn set_maskout(&self, maskout: &[bool]) -> Result<(), &'static str> {
+        let mut slot = self
+            .block_maskout
+            .lock()
+            .map_err(|_| "Maskout mutex poisoned")?;
+        *slot = Some(maskout.to_vec());
+        Ok(())
+    }
+
+    fn one_shot_dparams(&self) -> DParams {
+        let mut dparams = self.dparams.clone();
+        dparams.block_maskout = self
+            .block_maskout
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        dparams
+    }
+
+    /// Decompress `chunk` into a newly allocated buffer using this context's parameters.
+    pub fn decompress_chunk(&self, chunk: &[u8]) -> Result<Vec<u8>, &'static str> {
+        let dparams = self.one_shot_dparams();
+        decompress_chunk_with_dparams(chunk, &dparams)
+    }
+
+    /// Backwards-compatible alias for [`DContext::decompress_chunk`].
+    pub fn decompress(&self, chunk: &[u8]) -> Result<Vec<u8>, &'static str> {
+        self.decompress_chunk(chunk)
+    }
+
+    /// Decompress `chunk` into `dest` using this context's parameters.
+    pub fn decompress_chunk_into(
+        &self,
+        chunk: &[u8],
+        dest: &mut [u8],
+    ) -> Result<usize, &'static str> {
+        let dparams = self.one_shot_dparams();
+        decompress_chunk_into_with_dparams(chunk, dest, &dparams)
+    }
+
+    /// Backwards-compatible alias for [`DContext::decompress_chunk_into`].
+    pub fn decompress_into(&self, chunk: &[u8], dest: &mut [u8]) -> Result<usize, &'static str> {
+        self.decompress_chunk_into(chunk, dest)
+    }
+
+    /// Decompress every block in a variable-length-block chunk.
+    pub fn decompress_vl_blocks(&self, chunk: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
+        let dparams = self.dparams();
+        decompress_vl_blocks_with_dparams(chunk, &dparams)
+    }
+
+    /// Backwards-compatible alias for [`DContext::decompress_vl_blocks`].
+    pub fn vldecompress(&self, chunk: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
+        self.decompress_vl_blocks(chunk)
+    }
+
+    /// Decompress one block from a variable-length-block chunk.
+    pub fn decompress_vl_block(
+        &self,
+        chunk: &[u8],
+        nblock: usize,
+    ) -> Result<Vec<u8>, &'static str> {
+        let dparams = self.dparams();
+        decompress_vl_block_with_dparams(chunk, nblock, &dparams)
+    }
+
+    /// Backwards-compatible alias for [`DContext::decompress_vl_block`].
+    pub fn vldecompress_block(&self, chunk: &[u8], nblock: usize) -> Result<Vec<u8>, &'static str> {
+        self.decompress_vl_block(chunk, nblock)
+    }
+
+    /// Extract logical items from a chunk.
+    pub fn get_items(
+        &self,
+        chunk: &[u8],
+        start: usize,
+        nitems: usize,
+    ) -> Result<Vec<u8>, &'static str> {
+        get_items_with_dparams(chunk, start, nitems, &self.dparams)
+    }
+
+    /// Backwards-compatible alias for [`DContext::get_items`].
+    pub fn getitem(
+        &self,
+        chunk: &[u8],
+        start: usize,
+        nitems: usize,
+    ) -> Result<Vec<u8>, &'static str> {
+        self.get_items(chunk, start, nitems)
+    }
+
+    /// Extract logical items from a chunk into caller-provided storage.
+    pub fn get_items_into(
+        &self,
+        chunk: &[u8],
+        start: usize,
+        nitems: usize,
+        dest: &mut [u8],
+    ) -> Result<usize, &'static str> {
+        let byte_len = item_range_byte_len(chunk, start, nitems)?;
+        if byte_len > dest.len() {
+            return Err("Destination too small");
+        }
+        let items = self.get_items(chunk, start, nitems)?;
+        dest[..items.len()].copy_from_slice(&items);
+        Ok(items.len())
+    }
+
+    /// Backwards-compatible alias for [`DContext::get_items_into`].
+    pub fn getitem_into(
+        &self,
+        chunk: &[u8],
+        start: usize,
+        nitems: usize,
+        dest: &mut [u8],
+    ) -> Result<usize, &'static str> {
+        self.get_items_into(chunk, start, nitems, dest)
+    }
+}
+
+impl From<DParams> for DContext {
+    fn from(dparams: DParams) -> Self {
+        Self::new(dparams)
+    }
+}
+
+/// C-name alias for creating a decompression context.
+pub fn blosc2_create_dctx(dparams: DParams) -> Result<DContext, &'static str> {
+    let ctx = DContext::new(dparams);
+    Ok(ctx)
+}
+
+/// C-style status adapter for [`blosc2_create_dctx`].
+pub fn blosc2_create_dctx_c(dparams: DParams) -> (i32, Option<DContext>) {
+    match blosc2_create_dctx(dparams) {
+        Ok(ctx) => (BLOSC2_ERROR_SUCCESS, Some(ctx)),
+        Err(err) => (blosc2_error_code(err), None),
+    }
+}
+
+/// Rust contexts are owned values; this no-op consumes the context for
+/// C-Blosc2 source-name parity with `blosc2_free_ctx`.
+pub fn blosc2_free_ctx<T>(_ctx: T) {}
+
+/// Nullable status-shaped context free adapter for C API parity.
+pub fn blosc2_free_ctx_c<T>(_ctx: Option<T>) -> i32 {
+    BLOSC2_ERROR_SUCCESS
+}
+
+/// C-name adapter for setting a one-shot decompression block maskout.
+pub fn blosc2_set_maskout(ctx: &DContext, maskout: &[bool], nblocks: i32) -> i32 {
+    let nblocks = match checked_c_buffer_len(nblocks, maskout.len()) {
+        Ok(nblocks) => nblocks,
+        Err(code) => return code,
+    };
+    match ctx.set_maskout(&maskout[..nblocks]) {
+        Ok(()) => BLOSC2_ERROR_SUCCESS,
+        Err(err) => blosc2_error_code(err),
+    }
+}
+
+/// C-style context decompression adapter: returns bytes written or a negative
+/// `BLOSC2_ERROR_*` code on failure.
+pub fn blosc2_decompress_ctx(
+    ctx: &DContext,
+    src: &[u8],
+    srcsize: i32,
+    dest: &mut [u8],
+    destsize: i32,
+) -> i32 {
+    let dparams = ctx.one_shot_dparams();
+    let chunk = match checked_c_declared_chunk(src, srcsize) {
+        Ok(chunk) => chunk,
+        Err(code) => return code,
+    };
+    if destsize < 0 {
+        return BLOSC2_ERROR_WRITE_BUFFER;
+    }
+    let destsize = destsize as usize;
+    if destsize > dest.len() {
+        return BLOSC2_ERROR_INVALID_PARAM;
+    }
+    match decompress_into_with_dparams(chunk, &mut dest[..destsize], &dparams) {
+        Ok(written) => result_len_to_c(Ok(written)),
+        Err(err) => blosc2_error_code(err),
+    }
+}
+
+/// C-style context VL-block decompression adapter.
+pub fn blosc2_vldecompress_ctx(
+    ctx: &DContext,
+    src: &[u8],
+    srcsize: i32,
+) -> (i32, Option<Vec<Vec<u8>>>) {
+    let chunk = match checked_c_declared_chunk(src, srcsize) {
+        Ok(chunk) => chunk,
+        Err(code) => return (code, None),
+    };
+    match ctx.decompress_vl_blocks(chunk) {
+        Ok(blocks) => (
+            i32::try_from(blocks.len()).unwrap_or(BLOSC2_ERROR_INVALID_PARAM),
+            Some(blocks),
+        ),
+        Err(err) => (blosc2_error_code(err), None),
+    }
+}
+
+/// C-style VL-block decompression adapter with caller-owned output vectors.
+pub fn blosc2_vldecompress_ctx_c(
+    ctx: &DContext,
+    src: &[u8],
+    srcsize: i32,
+    blocks: &mut [Vec<u8>],
+    block_sizes: &mut [i32],
+    nblocks: i32,
+) -> i32 {
+    if nblocks <= 0 {
+        return BLOSC2_ERROR_INVALID_PARAM;
+    }
+    let nblocks = match checked_c_buffer_len(nblocks, blocks.len()) {
+        Ok(nblocks) => nblocks,
+        Err(code) => return code,
+    };
+    if block_sizes.len() < nblocks {
+        return BLOSC2_ERROR_INVALID_PARAM;
+    }
+    let chunk = match checked_c_declared_chunk(src, srcsize) {
+        Ok(chunk) => chunk,
+        Err(code) => return code,
+    };
+    let header = match ChunkHeader::read(chunk) {
+        Ok(header) => normalize_regular_header_blocksize(header),
+        Err(err) => return cbuffer_header_error_code(err),
+    };
+    if let Err(err) = validate_header(&header, chunk.len()) {
+        return blosc2_error_code(err);
+    }
+    if !header.vl_blocks() {
+        return blosc2_error_code("Chunk does not use VL-blocks");
+    }
+    if let Err(err) = validate_vl_layout(chunk, &header) {
+        return blosc2_error_code(err);
+    }
+    let count = header.blocksize as usize;
+    if count > nblocks {
+        return BLOSC2_ERROR_INVALID_PARAM;
+    }
+    let dparams = ctx.dparams();
+    let maskout = match validated_block_maskout(&dparams, count) {
+        Ok(maskout) => maskout,
+        Err(err) => return blosc2_error_code(err),
+    };
+    for idx in 0..count {
+        let block_size = match vl_block_uncompressed_size(chunk, idx) {
+            Ok(size) => size,
+            Err(err) => return blosc2_error_code(err),
+        };
+        block_sizes[idx] = i32::try_from(block_size).unwrap_or(BLOSC2_ERROR_2GB_LIMIT);
+        if block_sizes[idx] < 0 {
+            return block_sizes[idx];
+        }
+        blocks[idx].clear();
+        blocks[idx].resize(block_size, 0);
+        if block_is_masked(maskout, idx) {
+            // C leaves malloc-backed masked block contents indeterminate.
+            // Vec cannot safely expose uninitialized bytes, so this adapter
+            // claims only size parity and returns deterministic zeroes.
+            continue;
+        }
+        match decompress_vl_block_with_dparams(chunk, idx, &dparams) {
+            Ok(block) => {
+                blocks[idx] = block;
+            }
+            Err(err) => return blosc2_error_code(err),
+        }
+    }
+    count as i32
+}
+
+/// C-name context VL-block single-block decompression adapter.
+///
+/// C-Blosc2 allocates storage for the decompressed block and returns it to the
+/// caller via an out pointer. The Rust C-name adapter mirrors that ownership
+/// shape with `Option<Vec<u8>>`; the status is the block size on success.
+pub fn blosc2_vldecompress_block_ctx(
+    ctx: &DContext,
+    src: &[u8],
+    srcsize: i32,
+    nblock: usize,
+) -> (i32, Option<Vec<u8>>) {
+    let chunk = match checked_c_declared_chunk(src, srcsize) {
+        Ok(chunk) => chunk,
+        Err(code) => return (code, None),
+    };
+    let bsize = match vl_block_uncompressed_size(chunk, nblock) {
+        Ok(size) => size,
+        Err(err) => return (blosc2_error_code(err), None),
+    };
+    let dparams = ctx.dparams();
+    let header = match ChunkHeader::read(chunk) {
+        Ok(header) => normalize_regular_header_blocksize(header),
+        Err(err) => return (cbuffer_header_error_code(err), None),
+    };
+    let maskout = match validated_block_maskout(&dparams, header.blocksize as usize) {
+        Ok(maskout) => maskout,
+        Err(err) => return (blosc2_error_code(err), None),
+    };
+    if block_is_masked(maskout, nblock) {
+        return (usize_to_c_return(bsize), Some(vec![0; bsize]));
+    }
+    match decompress_vl_block_with_dparams(chunk, nblock, &dparams) {
+        Ok(block) => (usize_to_c_return(block.len()), Some(block)),
+        Err(err) => (blosc2_error_code(err), None),
+    }
+}
+
+/// Caller-buffer VL-block single-block decompression adapter.
+pub fn blosc2_vldecompress_block_ctx_into(
+    ctx: &DContext,
+    src: &[u8],
+    srcsize: i32,
+    nblock: usize,
+    dest: &mut [u8],
+) -> i32 {
+    let chunk = match checked_c_declared_chunk(src, srcsize) {
+        Ok(chunk) => chunk,
+        Err(code) => return code,
+    };
+    let bsize = match vl_block_uncompressed_size(chunk, nblock) {
+        Ok(size) => size,
+        Err(err) => return blosc2_error_code(err),
+    };
+    let dparams = ctx.dparams();
+    let header = match ChunkHeader::read(chunk) {
+        Ok(header) => normalize_regular_header_blocksize(header),
+        Err(err) => return cbuffer_header_error_code(err),
+    };
+    let maskout = match validated_block_maskout(&dparams, header.blocksize as usize) {
+        Ok(maskout) => maskout,
+        Err(err) => return blosc2_error_code(err),
+    };
+    if dest.len() < bsize {
+        return BLOSC2_ERROR_WRITE_BUFFER;
+    }
+    if block_is_masked(maskout, nblock) {
+        return usize_to_c_return(bsize);
+    }
+    match decompress_vl_block_with_dparams(chunk, nblock, &dparams) {
+        Ok(block) => {
+            dest[..block.len()].copy_from_slice(&block);
+            usize_to_c_return(block.len())
+        }
+        Err(err) => blosc2_error_code(err),
+    }
+}
+
+/// C-style signed VL-block single-block decompression adapter.
+pub fn blosc2_vldecompress_block_ctx_c(
+    ctx: &DContext,
+    src: &[u8],
+    srcsize: i32,
+    nblock: i32,
+    dest: &mut [u8],
+    destsize: i32,
+) -> i32 {
+    if nblock < 0 {
+        return BLOSC2_ERROR_INVALID_PARAM;
+    }
+    let destsize = match checked_c_buffer_len(destsize, dest.len()) {
+        Ok(size) => size,
+        Err(code) => return code,
+    };
+    blosc2_vldecompress_block_ctx_into(ctx, src, srcsize, nblock as usize, &mut dest[..destsize])
+}
+
+/// C-style compression-context parameter getter.
+pub fn blosc2_ctx_get_cparams(ctx: &CContext) -> (i32, CParams) {
+    (BLOSC2_ERROR_SUCCESS, ctx.cparams())
+}
+
+/// C-style decompression-context parameter getter.
+pub fn blosc2_ctx_get_dparams(ctx: &DContext) -> (i32, DParams) {
+    (BLOSC2_ERROR_SUCCESS, ctx.dparams())
+}
+
+/// Check if codec is "high compression ratio" — needs larger blocks.
+fn is_hcr(compcode: u8) -> bool {
+    matches!(compcode, BLOSC_LZ4HC | BLOSC_ZLIB | BLOSC_ZSTD)
+}
+
+/// Determine if blocks should be split into typesize streams.
+fn should_split(
+    compcode: u8,
+    clevel: u8,
+    splitmode: i32,
+    typesize: i32,
+    blocksize: i32,
+    filter_flags: u8,
+) -> bool {
+    match splitmode {
+        BLOSC_ALWAYS_SPLIT => return true,
+        BLOSC_NEVER_SPLIT => return false,
+        _ => {}
+    }
+
+    // MAX_STREAMS in c-blosc2/blosc/stune.h:24
+    let max_streams = 16;
+    let min_buffersize = BLOSC_MIN_BUFFERSIZE as i32;
+
+    (compcode == BLOSC_BLOSCLZ || compcode == BLOSC_LZ4 || (compcode == BLOSC_ZSTD && clevel <= 5))
+        && (filter_flags & BLOSC_DOSHUFFLE != 0)
+        && typesize <= max_streams
+        && (blocksize / typesize) >= min_buffersize
+}
+
+/// Compute the automatic blocksize (stune algorithm).
+pub(crate) fn compute_blocksize(cparams: &CParams, nbytes: i32) -> i32 {
+    let clevel = cparams.clevel as i32;
+    let typesize = cparams.typesize;
+
+    if nbytes < typesize {
+        return 1;
+    }
+
+    if cparams.blocksize > 0 {
+        let mut bs = cparams.blocksize;
+        if bs > nbytes {
+            bs = nbytes;
+        }
+        if bs > typesize {
+            bs = bs / typesize * typesize;
+        }
+        return bs;
+    }
+
+    let filter_flags = compute_filter_flags(&cparams.filters);
+    let do_split = should_split(
+        cparams.compcode,
+        cparams.clevel,
+        cparams.splitmode,
+        typesize,
+        nbytes,
+        filter_flags,
+    );
+
+    let mut blocksize = nbytes;
+
+    if nbytes >= L1_CACHE as i32 {
+        blocksize = L1_CACHE as i32;
+
+        if is_hcr(cparams.compcode) {
+            blocksize *= 2;
+        }
+
+        match clevel {
+            0 => blocksize /= 4,
+            1 => blocksize /= 2,
+            2 => {}
+            3 => blocksize *= 2,
+            4 | 5 => blocksize *= 4,
+            6..=8 => blocksize *= 8,
+            9 => {
+                blocksize *= 8;
+                if is_hcr(cparams.compcode) {
+                    blocksize *= 2;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if clevel > 0 && do_split {
+        blocksize = match clevel {
+            1..=3 => 32 * 1024,
+            4..=6 => 64 * 1024,
+            7 => 128 * 1024,
+            8 => 256 * 1024,
+            _ => 512 * 1024,
+        };
+        blocksize *= typesize;
+        if blocksize > 4 * 1024 * 1024 {
+            blocksize = 4 * 1024 * 1024;
+        }
+        if blocksize < 32 * 1024 {
+            blocksize = 32 * 1024;
+        }
+    }
+
+    if blocksize > nbytes {
+        blocksize = nbytes;
+    }
+    if blocksize > typesize {
+        blocksize = blocksize / typesize * typesize;
+    }
+
+    blocksize
+}
+
+/// Compute filter_flags from the filter array (for header compatibility).
+fn compute_filter_flags(filters: &[u8; BLOSC2_MAX_FILTERS]) -> u8 {
+    let mut flags = 0u8;
+    for &f in filters.iter() {
+        match f {
+            BLOSC_SHUFFLE => flags |= BLOSC_DOSHUFFLE,
+            BLOSC_BITSHUFFLE => flags |= BLOSC_DOBITSHUFFLE,
+            BLOSC_DELTA => flags |= BLOSC_DODELTA,
+            _ => {}
+        }
+    }
+    flags
+}
+
+fn normalized_typesize(typesize: i32) -> i32 {
+    if typesize as usize > BLOSC_MAX_TYPESIZE {
+        1
+    } else {
+        typesize
+    }
+}
+
+pub(crate) fn normalized_cparams(cparams: &CParams) -> CParams {
+    let mut normalized = cparams.clone();
+    normalized.typesize = normalized_typesize(normalized.typesize);
+    if matches!(normalized.typesize, 1 | 2 | 4 | 8)
+        && normalized.filters[..BLOSC2_MAX_FILTERS - 1]
+            .iter()
+            .all(|&filter| filter == BLOSC_NOFILTER)
+        && normalized.filters[BLOSC2_MAX_FILTERS - 1] == BLOSC_DELTA
+    {
+        normalized.filters[BLOSC2_MAX_FILTERS - 1] = if normalized.typesize > 1 {
+            BLOSC_SHUFFLE
+        } else {
+            BLOSC_NOFILTER
+        };
+        normalized.filters[BLOSC2_MAX_FILTERS - 2] = BLOSC_DELTA;
+    }
+    normalized
+}
+
+/// Validate caller-supplied compression parameters against the chunk size and codec/filter registry.
+pub(crate) fn validate_cparams(cparams: &CParams, nbytes: usize) -> Result<(), &'static str> {
+    if nbytes > BLOSC2_MAX_BUFFERSIZE as usize {
+        return Err("Input too large");
+    }
+    if !(1..=BLOSC2_MAXTYPESIZE as i32).contains(&cparams.typesize) {
+        return Err("Invalid typesize");
+    }
+    if cparams.clevel > 9 {
+        return Err("Invalid compression level");
+    }
+    if cparams.blocksize < 0 {
+        return Err("Invalid blocksize");
+    }
+    if cparams.nthreads < 1 {
+        return Err("Invalid thread count");
+    }
+    if cparams.prefilter.is_some() {
+        let effective_typesize = normalized_typesize(cparams.typesize);
+        if cparams.prefilter_output_typesize != 0
+            && cparams.prefilter_output_typesize != effective_typesize
+        {
+            return Err("Unsupported prefilter output typesize");
+        }
+    }
+    if let Some(err) = unsupported_global_codec_error(cparams.compcode) {
+        return Err(err);
+    }
+    if !supported_core_or_static_codec(cparams.compcode)
+        && !codecs::is_registered_codec(cparams.compcode)
+    {
+        return Err("Unsupported codec");
+    }
+    if cparams.use_dict && !codecs::codec_supports_dict(cparams.compcode) {
+        return Err("Dictionary compression is only supported for Zstd, LZ4, and LZ4HC");
+    }
+    for &filter in &cparams.filters {
+        if let Some(err) = unsupported_global_filter_for_cparams(filter, cparams) {
+            return Err(err);
+        }
+        if !is_structurally_known_filter(filter) {
+            return Err("Unsupported filter");
+        }
+    }
+
+    Ok(())
+}
+
+fn is_structurally_known_filter(filter: u8) -> bool {
+    matches!(
+        filter,
+        BLOSC_NOFILTER | BLOSC_SHUFFLE | BLOSC_BITSHUFFLE | BLOSC_DELTA | BLOSC_TRUNC_PREC
+    ) || filters::is_registered_filter(filter)
+}
+
+/// Validate that a chunk header is self-consistent and that the encoded sizes fit `chunk_len`.
+fn validate_header(header: &ChunkHeader, chunk_len: usize) -> Result<(), &'static str> {
+    let header_len = header.header_len();
+    if chunk_len < header_len {
+        return Err("Chunk too small for header");
+    }
+    if header.nbytes < 0 {
+        return Err("Invalid negative nbytes");
+    }
+    if header.cbytes < 0 {
+        return Err("Invalid negative cbytes");
+    }
+    if header.version > BLOSC2_VERSION_FORMAT && (header.blosc2_flags2 & !BLOSC2_VL_BLOCKS) != 0 {
+        return Err("Unsupported chunk version");
+    }
+
+    let nbytes = header.nbytes as usize;
+    let cbytes = header.cbytes as usize;
+    if cbytes > chunk_len {
+        return Err("Chunk truncated");
+    }
+    if cbytes < header_len {
+        return Err("Invalid compressed size");
+    }
+    if nbytes > BLOSC2_MAX_BUFFERSIZE as usize {
+        return Err("Invalid nbytes");
+    }
+    if header.vl_blocks() && header.special_type() != BLOSC2_NO_SPECIAL {
+        return Err("VL-block chunks cannot use special values");
+    }
+    if header.special_type() == BLOSC2_NO_SPECIAL && !header.memcpyed() {
+        if !matches!(
+            header.compformat(),
+            BLOSC_BLOSCLZ_FORMAT
+                | BLOSC_LZ4_FORMAT
+                | BLOSC_ZLIB_FORMAT
+                | BLOSC_ZSTD_FORMAT
+                | BLOSC_UDCODEC_FORMAT
+        ) {
+            return Err("Unsupported codec format");
+        }
+        if header.compformat() == BLOSC_UDCODEC_FORMAT
+            && header.udcompcode != BLOSC_CODEC_NDLZ
+            && !codecs::is_registered_codec(header.udcompcode)
+        {
+            return Err(
+                unsupported_global_codec_error(header.udcompcode).unwrap_or("Unsupported codec")
+            );
+        }
+        if header.use_dict() && !codecs::codec_supp

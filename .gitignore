@@ -1,0 +1,11 @@
+/target/
+
+# Local translation/reference context, not crate source.
+/.codex
+/.codex/
+/convo.txt
+/upstream/
+
+# This is primarily a library crate. The optional CLI is covered by normal
+# dependency resolution when packaging/testing.
+/Cargo.lock
