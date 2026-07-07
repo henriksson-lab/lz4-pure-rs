@@ -165,10 +165,11 @@ impl EncoderBuilder {
             c: EncoderContext::new()?,
             limit: block_size,
             auto_flush: self.auto_flush,
-            input: Vec::with_capacity(block_size),
-            buffer: Vec::with_capacity(check_error(unsafe {
-                LZ4F_compressBound(block_size as size_t, &preferences)
-            })?),
+            input: Vec::new(),
+            buffer: Vec::with_capacity(frame_block_output_capacity(
+                block_size,
+                matches!(self.block_checksum, BlockChecksum::BlockChecksumEnabled),
+            )),
         };
         encoder.write_header(&preferences)?;
         Ok(encoder)
@@ -264,7 +265,12 @@ impl<W: Write> Encoder<W> {
 impl<W: Write> Write for Encoder<W> {
     fn write(&mut self, buffer: &[u8]) -> Result<usize> {
         if self.auto_flush {
-            self.write_update(buffer)?;
+            let mut offset = 0;
+            while offset < buffer.len() {
+                let end = cmp::min(offset + self.limit, buffer.len());
+                self.write_update(&buffer[offset..end])?;
+                offset = end;
+            }
             return Ok(buffer.len());
         }
 
@@ -280,6 +286,9 @@ impl<W: Write> Write for Encoder<W> {
 
             let available = self.limit - self.input.len();
             let size = cmp::min(remaining, available);
+            if self.input.capacity() < self.limit {
+                self.input.reserve_exact(self.limit - self.input.capacity());
+            }
             self.input.extend_from_slice(&buffer[offset..offset + size]);
             offset += size;
             if self.input.len() == self.limit {
@@ -308,6 +317,12 @@ impl<W: Write> Write for Encoder<W> {
         }
         self.w.flush()
     }
+}
+
+fn frame_block_output_capacity(block_size: usize, block_checksum: bool) -> usize {
+    let checksum_len = if block_checksum { 4 } else { 0 };
+    let block_bound = unsafe { LZ4_compressBound(block_size as i32) as usize };
+    4 + block_bound + checksum_len + 8
 }
 
 impl EncoderContext {

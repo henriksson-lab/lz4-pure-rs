@@ -2,9 +2,9 @@
 //!
 //! [`Decoder`] consumes a single LZ4 frame from an inner [`Read`] source
 //! and exposes the decompressed payload as a byte stream. The decoder owns
-//! a 4 MiB + 64 KiB scratch buffer used both to stage compressed input and
-//! to satisfy `LZ4F_decompress`'s "consume some src, produce some dst"
-//! contract. A single [`Decoder`] handles exactly one frame — to decode
+//! a small scratch buffer used to stage compressed input for
+//! `LZ4F_decompress`'s "consume some src, produce some dst" contract. A
+//! single [`Decoder`] handles exactly one frame — to decode
 //! concatenated frames, instantiate a new decoder per frame (see the CLI
 //! in `src/bin/lz4.rs` for an example).
 //!
@@ -16,13 +16,10 @@ use super::size_t;
 use std::io::{Error, ErrorKind, Read, Result};
 use std::ptr;
 
-// 4 MiB block payload + 4-byte block header + 4-byte block checksum +
-// frame header (max ~19 bytes) + content checksum trailer (4 bytes) +
-// slack so the slice-to-dst fast path in `LZ4F_decompress` can fire even
-// for incompressible 4 MiB blocks where the block is exactly the maximum
-// size. Without slack the fast path never fires for raw 4 MiB blocks and
-// the decoder always pays the buffered-input copy overhead.
-const BUFFER_SIZE: usize = 4 * 1024 * 1024 + 64 * 1024;
+// Keep the wrapper's compressed-input staging modest. `LZ4F_decompress`
+// accumulates only as much input as the current frame state requires, and the
+// caller-provided destination buffer still controls full-block fast paths.
+const BUFFER_SIZE: usize = 128 * 1024;
 
 // NOTE: unsafe to device Clone or Copy, otherwise
 // there can be multiple copies of the same inner LZ4 pointer
