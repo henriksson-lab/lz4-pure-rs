@@ -114,24 +114,26 @@ scheduler tick changes the result, so treat single-digit differences as parity.
 
 ### Peak RSS vs original `lz4 1.9.4`
 
-Peak resident set size from `/usr/bin/time -f %M`, single run on the same
-generated files. RSS is reported in MiB. This measures CLI process memory, not
-library-only allocator pressure, and is more sensitive to libc/kernel behavior
-than the timing table.
+Peak resident set size from `/usr/bin/time -f %M` on the same generated files.
+RSS is reported in MiB. This measures CLI process memory, not library-only
+allocator pressure, and is more sensitive to libc/kernel behavior than the
+timing table. Rows marked `*` were remeasured after the decoder staging-buffer
+and encoder allocation changes as the max of three runs on July 7, 2026; other
+rows are the earlier single-run snapshot.
 
 **Compression RSS:**
 
 | Input | Rust | System | Δ |
 |---|---:|---:|---:|
-| random64 | 10.3 MiB | 9.7 MiB | +6% |
-| zeros64 | 6.6 MiB | 5.6 MiB | +18% |
-| source-repeat | 9.7 MiB | 6.6 MiB | +48% |
+| random64* | 10.6 MiB | 9.7 MiB | +10% |
+| zeros64* | 6.6 MiB | 5.6 MiB | +17% |
+| source-repeat* | 9.7 MiB | 6.6 MiB | +44% |
 | loglike | 8.8 MiB | 5.9 MiB | +47% |
 | fasta-like | 10.0 MiB | 5.6 MiB | +78% |
 | dictionary-heavy | 9.7 MiB | 5.9 MiB | +63% |
 | binary-artifact | 6.9 MiB | 4.1 MiB | +70% |
 | many-small.tar | 6.5 MiB | 3.4 MiB | +90% |
-| already-compressed | 13.1 MiB | 9.7 MiB | +35% |
+| already-compressed* | 13.1 MiB | 9.7 MiB | +35% |
 | HC level 9 | 9.4 MiB | 6.6 MiB | +43% |
 | HC level 10 | 9.4 MiB | 6.6 MiB | +43% |
 | HC level 11 | 9.1 MiB | 6.6 MiB | +38% |
@@ -141,15 +143,15 @@ than the timing table.
 
 | Input | Rust | System | Δ |
 |---|---:|---:|---:|
-| random64 | 10.3 MiB | 1.6 MiB | +560% |
-| zeros64 | 6.2 MiB | 5.6 MiB | +11% |
-| source-repeat | 8.4 MiB | 6.9 MiB | +23% |
+| random64* | 2.8 MiB | 1.6 MiB | +80% |
+| zeros64* | 6.6 MiB | 5.6 MiB | +17% |
+| source-repeat* | 7.5 MiB | 6.9 MiB | +9% |
 | loglike | 7.2 MiB | 6.2 MiB | +15% |
 | fasta-like | 6.6 MiB | 5.6 MiB | +17% |
 | dictionary-heavy | 7.5 MiB | 5.9 MiB | +26% |
 | binary-artifact | 6.2 MiB | 4.4 MiB | +43% |
 | many-small.tar | 4.7 MiB | 3.8 MiB | +25% |
-| already-compressed | 10.3 MiB | 1.6 MiB | +560% |
+| already-compressed* | 2.8 MiB | 1.6 MiB | +80% |
 
 In short: Rust is at parity or faster than original `lz4 1.9.4` on most speed
 checks in this corpus. The largest measured Rust wins are 1.29x faster
@@ -158,9 +160,10 @@ compression on `dictionary-heavy`, 1.20x faster decompression on `fasta-like`,
 and 1.07x faster HC9 compression. The few sub-parity cases (`loglike`
 compression at 1.33x slower, HC11/HC12 at ~1.03-1.04x slower) are within
 single-tick measurement noise. The main cost is memory: the Rust CLI currently
-uses a few more MiB of RSS than the original C CLI, most visibly on the
-raw/incompressible decompression cases where the system binary stays near
-1.6 MiB.
+uses a few more MiB of RSS than the original C CLI. The post-change decoder
+staging-buffer work reduced the raw/incompressible decompression cases from
+about 10.3 MiB to about 2.8 MiB, while compression RSS remains above system on
+some large-block inputs.
 
 ## License
 
