@@ -62,8 +62,8 @@ impl<R: Read> Decoder<R> {
             buf: vec![0; BUFFER_SIZE].into_boxed_slice(),
             pos: BUFFER_SIZE,
             len: BUFFER_SIZE,
-            // Minimal LZ4 stream size
-            next: 11,
+            // Read the minimum header before deciding how much input to request.
+            next: 7,
             drain_pending: false,
         })
     }
@@ -115,7 +115,6 @@ impl<R: Read> Read for Decoder<R> {
                     // The lz4 context may still have more bytes to emit.
                 }
                 self.pos = 0;
-                self.next -= self.len;
             }
             while (dst_offset < buf.len()) && ((self.pos < self.len) || self.len == 0) {
                 let mut src_size = (self.len - self.pos) as size_t;
@@ -132,7 +131,9 @@ impl<R: Read> Read for Decoder<R> {
                 })?;
                 self.pos += src_size as usize;
                 dst_offset += dst_size as usize;
-                self.drain_pending = len == 1 && dst_size > 0;
+                // A decoder owns exactly one frame. Preserve the following
+                // frame in the underlying reader even across short reads.
+                (self.next, self.drain_pending) = unsafe { frame_read_limit(self.c.c, len) };
 
                 // We need to keep trying to read bytes from the decompressor
                 // until it is no longer emitting them, even after it
@@ -153,8 +154,6 @@ impl<R: Read> Read for Decoder<R> {
                 if len == 0 {
                     self.next = 0;
                     return Ok(dst_offset);
-                } else if self.next < len {
-                    self.next = len;
                 }
             }
         }
@@ -280,6 +279,40 @@ mod test {
 
         decoder.read_to_end(&mut actual).unwrap();
         assert_eq!(expected, actual);
+        finish_decode(decoder);
+    }
+
+    #[test]
+    fn short_skippable_frames_preserve_following_bytes() {
+        for size in 0..=3u32 {
+            let mut input = 0x184d2a50u32.to_le_bytes().to_vec();
+            input.extend_from_slice(&size.to_le_bytes());
+            input.resize(8 + size as usize, 0);
+            input.extend_from_slice(b"next frame");
+            let mut reader = input.as_slice();
+            let mut decoder = Decoder::new(&mut reader).unwrap();
+            assert_eq!(decoder.read(&mut [0; 1]).unwrap(), 0);
+            decoder.finish().1.unwrap();
+            assert_eq!(reader, b"next frame");
+        }
+    }
+
+    #[test]
+    fn buffered_block_checksum_preserves_following_bytes() {
+        let mut encoder = EncoderBuilder::new()
+            .checksum(crate::ContentChecksum::NoChecksum)
+            .block_checksum(crate::liblz4::BlockChecksum::BlockChecksumEnabled)
+            .build(Vec::new())
+            .unwrap();
+        let data = vec![b'a'; 4096];
+        encoder.write_all(&data).unwrap();
+        let frame = finish_encode(encoder);
+        // End the first read eight bytes into the compressed block.
+        let (head, tail) = frame.split_at(7 + 4 + 8);
+        let mut decoder = Decoder::new(head.chain(tail)).unwrap();
+        let mut output = Vec::new();
+        decoder.read_to_end(&mut output).unwrap();
+        assert_eq!(output, data);
         finish_decode(decoder);
     }
 

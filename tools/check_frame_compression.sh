@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Run each C driver against both the reference snapshot and the Rust ABI.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+lib=upstream/lz4/lib
+cc -O2 -fPIC -shared -I"$lib" "$lib"/{lz4,lz4hc,lz4frame,xxhash}.c -o "$work/reference.so"
+cargo rustc --release --lib --crate-type staticlib
+for suite in frame stream; do
+    driver="tools/upstream_${suite}_compress_audit.c"
+    cc -O2 -I"$lib" "$driver" "$work/reference.so" -o "$work/reference"
+    cc -O2 -I"$lib" "$driver" "${CARGO_TARGET_DIR:-target}/release/liblz4.a" -ldl -lpthread -lm -o "$work/rust"
+    "$work/reference" > "$work/expected"
+    "$work/rust" > "$work/actual"
+    diff -u "$work/expected" "$work/actual"
+    printf 'Matched %s %s compression cases.\n' "$(wc -l < "$work/expected")" "$suite"
+done

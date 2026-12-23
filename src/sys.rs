@@ -107,8 +107,7 @@ pub struct LZ4FDecompressOptions {
     /// in owned context storage, so the flag is accepted but has no behavioral
     /// effect.
     pub stable_dst: c_uint,
-    /// When non-zero, block and content checksum fields are consumed but not
-    /// validated, matching upstream `LZ4F_decompressOptions_t`.
+    /// Skip content and raw block checksums. Upstream always verifies compressed blocks.
     pub skipChecksums: c_uint,
     pub reserved: [c_uint; 2],
 }
@@ -156,7 +155,7 @@ const LAST_LITERALS: usize = 5;
 const MFLIMIT: usize = 12;
 const OPTIMAL_ML: usize = 18;
 const LZ4_MAX_INPUT_SIZE: c_int = 0x7E00_0000;
-const LZ4HC_CLEVEL_MIN: c_int = 3;
+const LZ4HC_CLEVEL_MIN: c_int = 2;
 const LZ4HC_CLEVEL_DEFAULT: c_int = 9;
 const LZ4HC_CLEVEL_MAX: c_int = 12;
 const LZ4F_MAGIC: [u8; 4] = [0x04, 0x22, 0x4D, 0x18];
@@ -252,6 +251,14 @@ struct CompressionCtx {
     pending: Vec<u8>,
     total_input: u64,
     external_dictionary: bool,
+    fast: Option<Box<EncodeStreamCtx>>,
+    mid: Option<Box<MidTables>>,
+    hc_cdict: Option<HcTables<'static>>,
+    // Model the upstream tmpIn cursor independently of Vec reallocations.
+    buffered_history: bool,
+    prefix_len: usize,
+    last_end: usize,
+    raw: bool,
     started: bool,
 }
 
@@ -287,61 +294,181 @@ impl Default for FramePrefs {
     }
 }
 
+/// Translation of upstream `LZ4F_dctx_s` (lz4frame.c). Frame info fields
+/// mirror `dctx->frameInfo`; `dictionary` owns the decoding history (external
+/// dictionary and/or linked-block history) instead of upstream's `dict`
+/// pointer into `dst` / `tmpOutBuffer`.
 #[derive(Debug)]
 struct DecompressionCtx {
-    input: Vec<u8>,
-    pending: Vec<u8>,
-    pending_pos: usize,
-    pos: usize,
-    parsed_header: bool,
-    done: bool,
+    stage: DStage,
+    skippable: bool,
+    block_size_id: u8,
+    block_independent: bool,
     block_checksum: bool,
     content_checksum: bool,
     content_size: u64,
-    content_read: u64,
     dict_id: c_uint,
-    block_independent: bool,
-    block_max: usize,
+    frame_remaining: u64,
+    max_block: usize,
+    tmp_in: Vec<u8>,
+    tmp_in_size: usize,
+    tmp_in_target: usize,
+    tmp_out: Vec<u8>,
+    tmp_out_start: usize,
+    tmp_out_size: usize,
     dictionary: Vec<u8>,
-    external_dictionary: bool,
     content_hasher: XxHash32,
-    raw_block_remaining: usize,
-    raw_block_checksum: XxHash32,
+    block_hasher: XxHash32,
     skip_checksums: bool,
+    header: [u8; LZ4F_MAX_FH_SIZE],
 }
 
-#[derive(Debug)]
+/// Upstream's 64 KB history window (`64 KB` in lz4.c / lz4hc.c). Distinct from
+/// `LZ4_DISTANCE_MAX` (65535), which only bounds match offsets.
+const LZ4_HISTORY_MAX: usize = 64 * 1024;
+
+/// HC streaming state. Plain-old-data (no heap ownership) so that the
+/// upstream "initialize arbitrary memory" entry points (`LZ4_initStreamHC`,
+/// `LZ4_resetStreamHC`, `LZ4_resetStreamStateHC`, `LZ4_compress_HC_extStateHC`)
+/// can overwrite a state without leaking, whatever it previously held.
+///
+/// The address fields mirror `LZ4HC_CCtx_internal`'s pointers (`prefixStart`,
+/// `end`, `dictStart`) as plain integers: they are only compared, never
+/// dereferenced. The referenceable bytes themselves are copied into `history`.
 struct HcStreamCtx {
     compression_level: c_int,
-    dictionary: Vec<u8>,
-    attached_dictionary: bool,
     favor_dec_speed: bool,
+    /// Upstream `dirty`: a compression failed, so the next
+    /// `LZ4_resetStreamHC_fast()` must perform a full re-initialization.
+    dirty: bool,
+    /// Emulates upstream `dictCtx`: the leading `history_len - own_len` bytes
+    /// of `history` come from an attached dictionary stream.
+    attached_dictionary: bool,
+    attached_mid: bool,
+    attached_end: usize,
+    /// `prefixStart` (0 == NULL, i.e. not initialized).
+    prefix_start: usize,
+    /// `end`.
+    end: usize,
+    /// `dictStart`.
+    dict_start: usize,
+    /// `dictLimit - lowLimit`: length of the external dictionary segment.
+    ext_len: usize,
+    /// `dictLimit`.
+    dict_limit: usize,
+    // Level 2 keeps its actual probes between blocks. Re-seeding every
+    // history byte would produce a different set of candidate matches.
+    mid: Option<MidTables>,
+    /// Length of the retained tail of the attached dictionary, external dictionary and prefix.
+    history_len: usize,
+    history: [u8; LZ4_HISTORY_MAX],
 }
 
-#[derive(Debug, Default)]
+impl std::fmt::Debug for HcStreamCtx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HcStreamCtx")
+            .field("compression_level", &self.compression_level)
+            .field("favor_dec_speed", &self.favor_dec_speed)
+            .field("attached_dictionary", &self.attached_dictionary)
+            .field("history_len", &self.history_len)
+            .finish_non_exhaustive()
+    }
+}
+
+// Caller-owned stream storage can be reinitialized at any time. Keep both
+// the hash table and the copied history inline so a reset needs no destructor.
+#[derive(Default)]
+#[repr(C)]
+struct FastStream {
+    active: EncodeStreamCtx,
+    // Snapshot the pending attachment separately. Detaching it must not
+    // discard the active prefix, and saveDict only sees the active stream.
+    attached: Option<EncodeStreamCtx>,
+}
+
+#[derive(Clone, Debug)]
+#[repr(C)]
 struct EncodeStreamCtx {
-    /// Accumulated stream history (the last <= 64 KiB of previously compressed
-    /// source). Mirrors the bytes upstream reaches through `dictBase` in the
-    /// `usingExtDict` path; kept contiguous so older blocks within
-    /// `LZ4_DISTANCE_MAX` remain referenceable.
-    dictionary: Vec<u8>,
-    attached_dictionary: bool,
-    /// Persistent hash table of absolute indices (in `current_offset` space),
-    /// matching `LZ4_stream_t_internal::hashTable`. Empty until first allocated
-    /// by `LZ4_loadDict()` or the first streaming compression.
-    hash_table: Vec<u32>,
-    /// `LZ4_stream_t_internal::currentOffset`: the index assigned to the start
-    /// of the next block. `LZ4_loadDict()` bumps it by a full 64 KiB window.
+    hash_table: [u32; 1 << LZ4_HASH_BITS],
     current_offset: u32,
-    /// `LZ4_stream_t_internal::dictSize`: the logical size of the trailing
-    /// dictionary region (loaded dict size, then the previous block's size),
-    /// used for the `dictSmall` / `prefixIdxLimit` reachability checks.
     dict_size: u32,
+    // Address for contiguity and overlap checks only. All reads use history.
+    dict_ptr: usize,
+    attached_dictionary: bool,
+    history: [u8; LZ4_HISTORY_MAX],
+}
+
+impl Default for EncodeStreamCtx {
+    fn default() -> Self {
+        Self {
+            hash_table: [0; 1 << LZ4_HASH_BITS],
+            current_offset: 0,
+            dict_size: 0,
+            dict_ptr: 0,
+            attached_dictionary: false,
+            history: [0; LZ4_HISTORY_MAX],
+        }
+    }
+}
+
+impl EncodeStreamCtx {
+    fn load_dict(&mut self, dict: &[u8], slow: bool) {
+        self.hash_table.fill(0);
+        self.current_offset = LZ4_HISTORY_MAX as u32;
+        self.dict_size = 0;
+        self.dict_ptr = 0;
+        self.attached_dictionary = false;
+        if dict.len() < HASH_UNIT {
+            return;
+        }
+        let dict = &dict[dict.len().saturating_sub(LZ4_HISTORY_MAX)..];
+        self.history[..dict.len()].copy_from_slice(dict);
+        self.dict_size = dict.len() as u32;
+        self.dict_ptr = dict.as_ptr() as usize;
+        let base = self.current_offset - self.dict_size;
+        for pos in (0..=dict.len() - HASH_UNIT).step_by(3) {
+            self.hash_table[hash_fast(dict, pos, false)] = base + pos as u32;
+        }
+        if slow {
+            for pos in 0..=dict.len() - HASH_UNIT {
+                let slot = &mut self.hash_table[hash_fast(dict, pos, false)];
+                if *slot == 0 {
+                    *slot = base + pos as u32;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 struct DecodeStreamCtx {
     dictionary: Vec<u8>,
+    prefix_end: usize,
+    prefix_len: usize,
+}
+
+impl DecodeStreamCtx {
+    // When the destination moves, the current prefix becomes the only
+    // external dictionary. Addresses are used solely to detect adjacency.
+    fn history_for(&self, dst: usize) -> &[u8] {
+        if self.prefix_end == dst {
+            &self.dictionary
+        } else {
+            &self.dictionary[self.dictionary.len() - self.prefix_len..]
+        }
+    }
+
+    fn record(&mut self, output: &[u8]) {
+        let start = output.as_ptr() as usize;
+        if self.prefix_end != start {
+            self.dictionary
+                .drain(..self.dictionary.len() - self.prefix_len);
+            self.prefix_len = 0;
+        }
+        append_hc_dictionary(&mut self.dictionary, output);
+        self.prefix_len = (self.prefix_len + output.len()).min(self.dictionary.len());
+        self.prefix_end = start.wrapping_add(output.len());
+    }
 }
 
 #[derive(Debug, Default)]
@@ -353,9 +480,19 @@ impl Default for HcStreamCtx {
     fn default() -> Self {
         Self {
             compression_level: LZ4HC_CLEVEL_DEFAULT,
-            dictionary: Vec::new(),
-            attached_dictionary: false,
             favor_dec_speed: false,
+            dirty: false,
+            attached_dictionary: false,
+            attached_mid: false,
+            attached_end: 0,
+            prefix_start: 0,
+            end: 0,
+            dict_start: 0,
+            ext_len: 0,
+            dict_limit: 0,
+            mid: None,
+            history_len: 0,
+            history: [0u8; LZ4_HISTORY_MAX],
         }
     }
 }
@@ -363,25 +500,27 @@ impl Default for HcStreamCtx {
 impl Default for DecompressionCtx {
     fn default() -> Self {
         Self {
-            input: Vec::new(),
-            pending: Vec::new(),
-            pending_pos: 0,
-            pos: 0,
-            parsed_header: false,
-            done: false,
+            stage: DStage::GetFrameHeader,
+            skippable: false,
+            block_size_id: 0,
+            block_independent: false,
             block_checksum: false,
             content_checksum: false,
             content_size: 0,
-            content_read: 0,
             dict_id: 0,
-            block_independent: true,
-            block_max: 64 * 1024,
+            frame_remaining: 0,
+            max_block: 0,
+            tmp_in: Vec::new(),
+            tmp_in_size: 0,
+            tmp_in_target: 0,
+            tmp_out: Vec::new(),
+            tmp_out_start: 0,
+            tmp_out_size: 0,
             dictionary: Vec::new(),
-            external_dictionary: false,
             content_hasher: XxHash32::new(0),
-            raw_block_remaining: 0,
-            raw_block_checksum: XxHash32::new(0),
+            block_hasher: XxHash32::new(0),
             skip_checksums: false,
+            header: [0; LZ4F_MAX_FH_SIZE],
         }
     }
 }
@@ -527,7 +666,7 @@ pub unsafe extern "C" fn LZ4_compress_fast(
 /// Allocate on 8-byte boundaries (a normal `malloc()` is sufficient).
 #[no_mangle]
 pub extern "C" fn LZ4_sizeofState() -> c_int {
-    ((1usize << (LZ4_HASH_BITS + 2)) + 32) as c_int
+    std::mem::size_of::<FastStream>() as c_int
 }
 
 /// `LZ4_compress_fast_extState()` :
@@ -583,6 +722,43 @@ pub unsafe extern "C" fn LZ4_compress_fast_extState_fastReset(
     LZ4_compress_fast_extState(state, source, dest, sourceSize, maxDestSize, acceleration)
 }
 
+// A null pointer represents an empty input in the block APIs. Avoid
+// constructing a Rust slice from it, even with a length of zero.
+unsafe fn block_input<'a>(src: *const c_char, size: c_int) -> Option<&'a [u8]> {
+    if size == 0 {
+        Some(&[])
+    } else if src.is_null() || !(1..=LZ4_MAX_INPUT_SIZE).contains(&size) {
+        None
+    } else {
+        Some(slice::from_raw_parts(src.cast(), size as usize))
+    }
+}
+
+unsafe fn compress_dest_size_entry(
+    src: *const c_char,
+    dst: *mut c_char,
+    size: *mut c_int,
+    capacity: c_int,
+    acceleration: c_int,
+) -> c_int {
+    if dst.is_null() || size.is_null() || capacity <= 0 {
+        return 0;
+    }
+    let Some(input) = block_input(src, *size) else {
+        return 0;
+    };
+    let output = slice::from_raw_parts_mut(dst.cast(), capacity as usize);
+    let acceleration = normalize_acceleration(acceleration);
+    if capacity >= LZ4_compressBound(*size) {
+        return compress_block(input, output, acceleration).map_or(0, |n| n as c_int);
+    }
+    let Some((consumed, written)) = compress_dest_size(input, output, acceleration) else {
+        return 0;
+    };
+    *size = consumed as c_int;
+    written as c_int
+}
+
 /// `LZ4_compress_destSize()` :
 /// Reverse the logic: compresses as much data as possible from `src` buffer into already
 /// allocated buffer `dst`, of size `>= dstCapacity`. This function either compresses the
@@ -607,21 +783,7 @@ pub unsafe extern "C" fn LZ4_compress_destSize(
     srcSizePtr: *mut c_int,
     targetDstSize: c_int,
 ) -> c_int {
-    if src.is_null()
-        || dst.is_null()
-        || srcSizePtr.is_null()
-        || *srcSizePtr < 0
-        || targetDstSize <= 0
-    {
-        return 0;
-    }
-    let src_slice = slice::from_raw_parts(src as *const u8, *srcSizePtr as usize);
-    let dst_slice = slice::from_raw_parts_mut(dst as *mut u8, targetDstSize as usize);
-    let Some((consumed, written)) = compress_dest_size(src_slice, dst_slice, 1) else {
-        return 0;
-    };
-    *srcSizePtr = consumed as c_int;
-    written as c_int
+    compress_dest_size_entry(src, dst, srcSizePtr, targetDstSize, 1)
 }
 
 /// `LZ4_compress_destSize_extState()` : introduced in v1.10.0.
@@ -636,35 +798,13 @@ pub unsafe extern "C" fn LZ4_compress_destSize_extState(
     targetDstSize: c_int,
     acceleration: c_int,
 ) -> c_int {
-    if state.is_null()
-        || src.is_null()
-        || dst.is_null()
-        || srcSizePtr.is_null()
-        || *srcSizePtr < 0
-        || targetDstSize <= 0
-    {
+    // lz4.c:1493 leaves the external state clean on every return. Our
+    // fill parser uses local scratch space, so initialize the caller's
+    // stream once and leave it untouched during compression.
+    if LZ4_initStream(state, LZ4_sizeofState() as usize).is_null() {
         return 0;
     }
-    if targetDstSize >= LZ4_compressBound(*srcSizePtr) {
-        return LZ4_compress_fast_extState(
-            state,
-            src,
-            dst,
-            *srcSizePtr,
-            targetDstSize,
-            acceleration,
-        );
-    }
-
-    let src_slice = slice::from_raw_parts(src as *const u8, *srcSizePtr as usize);
-    let dst_slice = slice::from_raw_parts_mut(dst as *mut u8, targetDstSize as usize);
-    let Some((consumed, written)) =
-        compress_dest_size(src_slice, dst_slice, normalize_acceleration(acceleration))
-    else {
-        return 0;
-    };
-    *srcSizePtr = consumed as c_int;
-    written as c_int
+    compress_dest_size_entry(src, dst, srcSizePtr, targetDstSize, acceleration)
 }
 
 /// `LZ4_compress_HC()` :
@@ -683,12 +823,14 @@ pub unsafe extern "C" fn LZ4_compress_HC(
     dstCapacity: c_int,
     compressionLevel: c_int,
 ) -> c_int {
-    if srcSize < 0 || dstCapacity <= 0 || src.is_null() || dst.is_null() {
+    let Some(src_slice) = block_input(src, srcSize) else {
+        return 0;
+    };
+    if dstCapacity <= 0 || dst.is_null() {
         return 0;
     }
-    let src = slice::from_raw_parts(src as *const u8, srcSize as usize);
     let dst = slice::from_raw_parts_mut(dst as *mut u8, dstCapacity as usize);
-    compress_block_hc(src, dst, compressionLevel, false).map_or(0, |n| n as c_int)
+    compress_block_hc(src_slice, dst, compressionLevel, false).map_or(0, |n| n as c_int)
 }
 
 /// Returns the size in bytes required for an `LZ4_compress_HC_extStateHC()` state buffer.
@@ -714,21 +856,13 @@ pub unsafe extern "C" fn LZ4_compress_HC_extStateHC(
     maxDstSize: c_int,
     compressionLevel: c_int,
 ) -> c_int {
-    if stateHC.is_null() || srcSize < 0 || maxDstSize <= 0 || src.is_null() || dst.is_null() {
+    // Mirror lz4hc.c:1561: full init (which validates size and alignment),
+    // then the fast-reset path. `HcStreamCtx` owns no heap memory, so
+    // re-initializing a previously used state does not leak.
+    if LZ4_initStreamHC(stateHC, LZ4_sizeofStateHC() as size_t).is_null() {
         return 0;
     }
-    let ctx = stateHC as *mut HcStreamCtx;
-    ptr::write(ctx, HcStreamCtx::default());
-    (*ctx).compression_level = normalize_hc_level(compressionLevel);
-    let src_slice = slice::from_raw_parts(src as *const u8, srcSize as usize);
-    let dst_slice = slice::from_raw_parts_mut(dst as *mut u8, maxDstSize as usize);
-    compress_hc_stream_block(
-        &mut *ctx,
-        src_slice,
-        dst_slice,
-        normalize_hc_level(compressionLevel),
-        false,
-    )
+    LZ4_compress_HC_extStateHC_fastReset(stateHC, src, dst, srcSize, maxDstSize, compressionLevel)
 }
 
 /// `LZ4_compress_HC_extStateHC_fastReset()` :
@@ -738,6 +872,7 @@ pub unsafe extern "C" fn LZ4_compress_HC_extStateHC(
 /// the state buffer is known to be correctly initialized already. The difference is that
 /// this function initializes the provided state with a call to `LZ4_resetStreamHC_fast()`
 /// while `LZ4_compress_HC_extStateHC()` starts with a call to `LZ4_resetStreamHC()`.
+/// Returns 0 if `state` is not correctly aligned.
 #[no_mangle]
 pub unsafe extern "C" fn LZ4_compress_HC_extStateHC_fastReset(
     state: *mut c_void,
@@ -747,19 +882,28 @@ pub unsafe extern "C" fn LZ4_compress_HC_extStateHC_fastReset(
     dstCapacity: c_int,
     compressionLevel: c_int,
 ) -> c_int {
-    if state.is_null() || srcSize < 0 || dstCapacity <= 0 || src.is_null() || dst.is_null() {
+    if state.is_null() || !(state as usize).is_multiple_of(std::mem::align_of::<HcStreamCtx>()) {
         return 0;
     }
+    if srcSize < 0 || dstCapacity <= 0 || (srcSize > 0 && src.is_null()) || dst.is_null() {
+        return 0;
+    }
+    // Mirror lz4hc.c:1549: LZ4_resetStreamHC_fast() + LZ4HC_init_internal(src),
+    // so no previous history is referenced: each call is independent.
     let ctx = &mut *(state as *mut HcStreamCtx);
-    ctx.compression_level = normalize_hc_level(compressionLevel);
-    let src_slice = slice::from_raw_parts(src as *const u8, srcSize as usize);
+    ctx.reset_fast(compressionLevel);
+    ctx.init_internal(src as usize);
+    let src_slice: &[u8] = if srcSize == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(src as *const u8, srcSize as usize)
+    };
     let dst_slice = slice::from_raw_parts_mut(dst as *mut u8, dstCapacity as usize);
     compress_hc_stream_block(
         ctx,
         src_slice,
         dst_slice,
         normalize_hc_level(compressionLevel),
-        ctx.favor_dec_speed,
     )
 }
 
@@ -779,25 +923,22 @@ pub unsafe extern "C" fn LZ4_compress_HC_destSize(
     compressionLevel: c_int,
 ) -> c_int {
     if stateHC.is_null()
-        || src.is_null()
         || dst.is_null()
         || srcSizePtr.is_null()
+        || (*srcSizePtr != 0 && src.is_null())
         || *srcSizePtr < 0
+        || *srcSizePtr > LZ4_MAX_INPUT_SIZE
         || targetDstSize <= 0
     {
         return 0;
     }
 
-    let src_len = *srcSizePtr as usize;
-    let src_slice = slice::from_raw_parts(src as *const u8, src_len);
-    let dst_slice = slice::from_raw_parts_mut(dst as *mut u8, targetDstSize as usize);
-    let Some((consumed, written)) =
-        compress_hc_dest_size(src_slice, dst_slice, compressionLevel, false)
-    else {
+    let stream = LZ4_initStreamHC(stateHC, LZ4_sizeofStateHC() as usize);
+    if stream.is_null() {
         return 0;
-    };
-    *srcSizePtr = consumed as c_int;
-    written as c_int
+    }
+    LZ4_setCompressionLevel(stream, compressionLevel);
+    LZ4_compress_HC_continue_destSize(stream, src, dst, srcSizePtr, targetDstSize)
 }
 
 /// Deprecated HC compression function. Use `LZ4_compress_HC()` instead.
@@ -915,12 +1056,23 @@ pub unsafe extern "C" fn LZ4_decompress_safe(
     compressedSize: c_int,
     maxDecompressedSize: c_int,
 ) -> c_int {
-    if compressedSize < 0 || maxDecompressedSize < 0 || source.is_null() || dest.is_null() {
+    if source.is_null()
+        || compressedSize < 0
+        || maxDecompressedSize < 0
+        || (dest.is_null() && maxDecompressedSize > 0)
+    {
         return -1;
     }
-    let src = slice::from_raw_parts(source as *const u8, compressedSize as usize);
-    let dst = slice::from_raw_parts_mut(dest as *mut u8, maxDecompressedSize as usize);
-    decompress_block(src, dst).map_or(-1, |n| n as c_int)
+    // Mirrors upstream `LZ4_decompress_safe` (lz4.c:2447).
+    decompress_generic::<false, false>(
+        source as *const u8,
+        dest as *mut u8,
+        compressedSize as usize,
+        maxDecompressedSize as usize,
+        0,
+        ptr::null(),
+        0,
+    )
 }
 
 /// `LZ4_decompress_safe_usingDict()` :
@@ -940,43 +1092,50 @@ pub unsafe extern "C" fn LZ4_decompress_safe_usingDict(
     dictStart: *const c_char,
     dictSize: c_int,
 ) -> c_int {
-    if compressedSize < 0
-        || maxDecompressedSize < 0
-        || dictSize < 0
-        || source.is_null()
-        || dest.is_null()
-        || (dictSize > 0 && dictStart.is_null())
-    {
-        return -1;
-    }
-
     // Mirrors upstream `LZ4_decompress_safe_usingDict` (lz4.c:2715-2727):
     // dispatch by dict layout to the corresponding specialised decoder.
     if dictSize == 0 {
         return LZ4_decompress_safe(source, dest, compressedSize, maxDecompressedSize);
     }
-    let src = slice::from_raw_parts(source as *const u8, compressedSize as usize);
-    let dst = slice::from_raw_parts_mut(dest as *mut u8, maxDecompressedSize as usize);
-    let dict = slice::from_raw_parts(dictStart as *const u8, dictSize as usize);
-
-    let dict_end = (dictStart as *const u8).add(dictSize as usize);
-    if dict_end == dest as *const u8 {
-        // Contiguous prefix (`dictStart + dictSize == dest`). Upstream
-        // routes to `LZ4_decompress_safe_withPrefix64k` when
-        // `dictSize >= 64 KB - 1` and to `LZ4_decompress_safe_withSmallPrefix`
-        // otherwise; both rely on the prefix bytes lying immediately before
-        // `dest` in memory and read them via implicit pointer arithmetic.
-        // The Rust ext-dict decoder reads the same bytes through an explicit
-        // dict slice, producing byte-equivalent output, so both branches map
-        // to the same call here. (A future pass could specialise these with
-        // unsafe pointer reads from `dst.as_ptr().sub(prefix_size)` if the
-        // benchmark ever shows a measurable gap.)
-        let _is_prefix_64k = dictSize as usize >= 64 * 1024 - 1;
-        return decompress_block_with_dict(src, dst, dict).map_or(-1, |n| n as c_int);
+    if compressedSize < 0
+        || maxDecompressedSize < 0
+        || dictSize < 0
+        || source.is_null()
+        || (dest.is_null() && maxDecompressedSize > 0)
+        || dictStart.is_null()
+    {
+        return -1;
     }
-
-    // forceExtDict path: dictionary lives in a separate buffer.
-    decompress_block_with_dict(src, dst, dict).map_or(-1, |n| n as c_int)
+    if (dictStart as *const u8).wrapping_add(dictSize as usize) == dest as *const u8 {
+        if dictSize as usize >= 64 * 1024 - 1 {
+            return LZ4_decompress_safe_withPrefix64k(
+                source,
+                dest,
+                compressedSize,
+                maxDecompressedSize,
+            );
+        }
+        // `LZ4_decompress_safe_withSmallPrefix`.
+        return decompress_generic::<false, false>(
+            source as *const u8,
+            dest as *mut u8,
+            compressedSize as usize,
+            maxDecompressedSize as usize,
+            dictSize as usize,
+            ptr::null(),
+            0,
+        );
+    }
+    // `LZ4_decompress_safe_forceExtDict`.
+    decompress_generic::<false, true>(
+        source as *const u8,
+        dest as *mut u8,
+        compressedSize as usize,
+        maxDecompressedSize as usize,
+        0,
+        dictStart as *const u8,
+        dictSize as usize,
+    )
 }
 
 /// `LZ4_decompress_safe_partial()` :
@@ -1003,18 +1162,20 @@ pub unsafe extern "C" fn LZ4_decompress_safe_partial(
     targetOutputSize: c_int,
     dstCapacity: c_int,
 ) -> c_int {
-    if compressedSize < 0
-        || targetOutputSize < 0
-        || dstCapacity < 0
-        || source.is_null()
-        || dest.is_null()
-    {
+    // Mirrors upstream `LZ4_decompress_safe_partial` (lz4.c:2455).
+    let out = cmp::min(targetOutputSize, dstCapacity);
+    if source.is_null() || compressedSize < 0 || out < 0 || (dest.is_null() && out > 0) {
         return -1;
     }
-    let src = slice::from_raw_parts(source as *const u8, compressedSize as usize);
-    let dst = slice::from_raw_parts_mut(dest as *mut u8, dstCapacity as usize);
-    let target = cmp::min(targetOutputSize as usize, dst.len());
-    decompress_block_partial(src, dst, target).map_or(-1, |n| n as c_int)
+    decompress_generic::<true, false>(
+        source as *const u8,
+        dest as *mut u8,
+        compressedSize as usize,
+        out as usize,
+        0,
+        ptr::null(),
+        0,
+    )
 }
 
 /// `LZ4_decompress_safe_partial_usingDict()` :
@@ -1033,17 +1194,6 @@ pub unsafe extern "C" fn LZ4_decompress_safe_partial_usingDict(
     dictStart: *const c_char,
     dictSize: c_int,
 ) -> c_int {
-    if compressedSize < 0
-        || targetOutputSize < 0
-        || dstCapacity < 0
-        || dictSize < 0
-        || source.is_null()
-        || dest.is_null()
-        || (dictSize > 0 && dictStart.is_null())
-    {
-        return -1;
-    }
-
     // Mirrors upstream `LZ4_decompress_safe_partial_usingDict` (lz4.c:2730-2743).
     if dictSize == 0 {
         return LZ4_decompress_safe_partial(
@@ -1054,33 +1204,44 @@ pub unsafe extern "C" fn LZ4_decompress_safe_partial_usingDict(
             dstCapacity,
         );
     }
-    let src = slice::from_raw_parts(source as *const u8, compressedSize as usize);
-    let dst = slice::from_raw_parts_mut(dest as *mut u8, dstCapacity as usize);
-    let dict = slice::from_raw_parts(dictStart as *const u8, dictSize as usize);
-
-    let dict_end = (dictStart as *const u8).add(dictSize as usize);
-    if dict_end == dest as *const u8 {
-        // Contiguous prefix — see `LZ4_decompress_safe_usingDict` for the
-        // rationale on why both upstream prefix specialisations collapse to
-        // the same Rust call.
-        let _is_prefix_64k = dictSize as usize >= 64 * 1024 - 1;
-        return decompress_block_partial_with_dict(
-            src,
-            dst,
-            cmp::min(targetOutputSize as usize, dst.len()),
-            dict,
-        )
-        .map_or(-1, |n| n as c_int);
+    let out = cmp::min(targetOutputSize, dstCapacity);
+    if source.is_null()
+        || compressedSize < 0
+        || out < 0
+        || dictSize < 0
+        || (dest.is_null() && out > 0)
+        || dictStart.is_null()
+    {
+        return -1;
     }
-
-    // forceExtDict path.
-    decompress_block_partial_with_dict(
-        src,
-        dst,
-        cmp::min(targetOutputSize as usize, dst.len()),
-        dict,
+    if (dictStart as *const u8).wrapping_add(dictSize as usize) == dest as *const u8 {
+        // `LZ4_decompress_safe_partial_withPrefix64k` (lowPrefix = dest - 64 KB)
+        // or `LZ4_decompress_safe_partial_withSmallPrefix`.
+        let prefix = if dictSize as usize >= 64 * 1024 - 1 {
+            64 * 1024
+        } else {
+            dictSize as usize
+        };
+        return decompress_generic::<true, false>(
+            source as *const u8,
+            dest as *mut u8,
+            compressedSize as usize,
+            out as usize,
+            prefix,
+            ptr::null(),
+            0,
+        );
+    }
+    // `LZ4_decompress_safe_partial_forceExtDict`.
+    decompress_generic::<true, true>(
+        source as *const u8,
+        dest as *mut u8,
+        compressedSize as usize,
+        out as usize,
+        0,
+        dictStart as *const u8,
+        dictSize as usize,
     )
-    .map_or(-1, |n| n as c_int)
 }
 
 /// `LZ4_decoderRingBufferSize()` : v1.8.2+
@@ -1122,11 +1283,18 @@ pub unsafe extern "C" fn LZ4_decompress_fast(
     dest: *mut c_char,
     originalSize: c_int,
 ) -> c_int {
-    if originalSize < 0 || source.is_null() || dest.is_null() {
+    if originalSize < 0 || source.is_null() || (dest.is_null() && originalSize > 0) {
         return -1;
     }
-    let dst = slice::from_raw_parts_mut(dest as *mut u8, originalSize as usize);
-    decompress_block_exact_ptr(source as *const u8, dst, &[]).map_or(-1, |n| n as c_int)
+    // Mirrors upstream `LZ4_decompress_fast` (lz4.c:2464).
+    decompress_unsafe_generic(
+        source as *const u8,
+        dest as *mut u8,
+        originalSize as usize,
+        0,
+        ptr::null(),
+        0,
+    )
 }
 
 /// Deprecated; use `LZ4_decompress_safe_partial_usingDict()` instead.
@@ -1143,18 +1311,33 @@ pub unsafe extern "C" fn LZ4_decompress_fast_usingDict(
     if originalSize < 0
         || dictSize < 0
         || source.is_null()
-        || dest.is_null()
+        || (dest.is_null() && originalSize > 0)
         || (dictSize > 0 && dictStart.is_null())
     {
         return -1;
     }
-    let dst = slice::from_raw_parts_mut(dest as *mut u8, originalSize as usize);
-    let dict = if dictSize > 0 {
-        slice::from_raw_parts(dictStart as *const u8, dictSize as usize)
-    } else {
-        &[]
-    };
-    decompress_block_exact_ptr(source as *const u8, dst, dict).map_or(-1, |n| n as c_int)
+    // Mirrors upstream `LZ4_decompress_fast_usingDict` (lz4.c:2745).
+    if dictSize == 0
+        || (dictStart as *const u8).wrapping_add(dictSize as usize) == dest as *const u8
+    {
+        return decompress_unsafe_generic(
+            source as *const u8,
+            dest as *mut u8,
+            originalSize as usize,
+            dictSize as usize,
+            ptr::null(),
+            0,
+        );
+    }
+    // `LZ4_decompress_fast_extDict`.
+    decompress_unsafe_generic(
+        source as *const u8,
+        dest as *mut u8,
+        originalSize as usize,
+        0,
+        dictStart as *const u8,
+        dictSize as usize,
+    )
 }
 
 /// Obsolete decompression function (since v1.8.0). Use `LZ4_decompress_fast()` instead.
@@ -1187,17 +1370,23 @@ pub unsafe extern "C" fn LZ4_decompress_safe_withPrefix64k(
     compressedSize: c_int,
     maxDstSize: c_int,
 ) -> c_int {
-    LZ4_decompress_safe_usingDict(
-        source,
-        dest,
-        compressedSize,
-        maxDstSize,
-        if maxDstSize > 0 {
-            dest.sub(cmp::min(maxDstSize as usize, LZ4_DISTANCE_MAX))
-        } else {
-            dest
-        },
-        cmp::min(maxDstSize.max(0) as usize, LZ4_DISTANCE_MAX) as c_int,
+    if source.is_null()
+        || compressedSize < 0
+        || maxDstSize < 0
+        || (dest.is_null() && maxDstSize > 0)
+    {
+        return -1;
+    }
+    // Mirrors upstream (lz4.c:2475): `withPrefix64k`, lowPrefix = dest - 64 KB.
+    // The caller guarantees the 64 KiB preceding `dest` are readable.
+    decompress_generic::<false, false>(
+        source as *const u8,
+        dest as *mut u8,
+        compressedSize as usize,
+        maxDstSize as usize,
+        64 * 1024,
+        ptr::null(),
+        0,
     )
 }
 
@@ -1209,16 +1398,17 @@ pub unsafe extern "C" fn LZ4_decompress_fast_withPrefix64k(
     dest: *mut c_char,
     originalSize: c_int,
 ) -> c_int {
-    LZ4_decompress_fast_usingDict(
-        source,
-        dest,
-        originalSize,
-        if originalSize > 0 {
-            dest.sub(cmp::min(originalSize as usize, LZ4_DISTANCE_MAX))
-        } else {
-            dest
-        },
-        cmp::min(originalSize.max(0) as usize, LZ4_DISTANCE_MAX) as c_int,
+    if originalSize < 0 || source.is_null() || (dest.is_null() && originalSize > 0) {
+        return -1;
+    }
+    // Mirrors upstream (lz4.c:2492): prefix of 64 KB before `dest`.
+    decompress_unsafe_generic(
+        source as *const u8,
+        dest as *mut u8,
+        originalSize as usize,
+        64 * 1024,
+        ptr::null(),
+        0,
     )
 }
 
@@ -1240,14 +1430,21 @@ pub unsafe extern "C" fn LZ4_decompress_fast_continue(
         return -1;
     }
     let ctx = &mut *(stream as *mut DecodeStreamCtx);
-    let dst = slice::from_raw_parts_mut(dest as *mut u8, originalSize as usize);
-    match decompress_block_exact_ptr(source as *const u8, dst, &ctx.dictionary) {
-        Some(n) => {
-            append_hc_dictionary(&mut ctx.dictionary, dst);
-            n as c_int
-        }
-        None => -1,
+    let history = ctx.history_for(dest as usize);
+    let result = decompress_unsafe_generic(
+        source as *const u8,
+        dest as *mut u8,
+        originalSize as usize,
+        0,
+        history.as_ptr(),
+        history.len(),
+    );
+    if result <= 0 {
+        return result;
     }
+    let dst = slice::from_raw_parts(dest as *const u8, originalSize as usize);
+    ctx.record(dst);
+    result
 }
 
 /// Tells when an `LZ4F_*` function result is an error code.
@@ -1350,6 +1547,13 @@ pub unsafe extern "C" fn LZ4F_createCompressionContext(
         pending: Vec::new(),
         total_input: 0,
         external_dictionary: false,
+        fast: None,
+        mid: None,
+        hc_cdict: None,
+        buffered_history: false,
+        prefix_len: 0,
+        last_end: 0,
+        raw: false,
         started: false,
     });
     ctx.0 = Box::into_raw(inner) as *mut c_void;
@@ -1374,7 +1578,15 @@ pub unsafe extern "C" fn LZ4F_cctx_size(ctx: LZ4FCompressionContext) -> size_t {
     if ctx.0.is_null() {
         0
     } else {
+        let inner = &*ctx.0.cast::<CompressionCtx>();
         std::mem::size_of::<CompressionCtx>()
+            + inner.pending.capacity()
+            + inner.dictionary.capacity()
+            + inner.fast.as_deref().map_or(0, std::mem::size_of_val)
+            + inner.mid.as_deref().map_or(0, std::mem::size_of_val)
+            + inner.hc_cdict.as_ref().map_or(0, |hc| {
+                std::mem::size_of_val(&*hc.hash) + std::mem::size_of_val(&*hc.chain)
+            })
     }
 }
 
@@ -1396,6 +1608,16 @@ pub unsafe extern "C" fn LZ4F_compressBegin(
         return ERROR_PARAMETER_NULL;
     }
     let inner = &mut *(ctx.0 as *mut CompressionCtx);
+    if dstMaxSize < LZ4F_MAX_FH_SIZE {
+        return ERROR_DST_TOO_SMALL;
+    }
+    inner.fast = None;
+    inner.mid = None;
+    inner.hc_cdict = None;
+    inner.buffered_history = false;
+    inner.prefix_len = 0;
+    inner.last_end = 0;
+    inner.raw = false;
     inner.prefs = preferences_from_ptr(preferencesPtr);
     inner.content_hasher = XxHash32::new(0);
     inner.dictionary.clear();
@@ -1404,9 +1626,6 @@ pub unsafe extern "C" fn LZ4F_compressBegin(
     inner.external_dictionary = false;
     inner.started = true;
     let header = frame_header(inner.prefs);
-    if dstMaxSize < header.len() {
-        return ERROR_DST_TOO_SMALL;
-    }
     ptr::copy_nonoverlapping(header.as_ptr(), dstBuffer, header.len());
     header.len()
 }
@@ -1432,6 +1651,9 @@ pub unsafe extern "C" fn LZ4F_compressBegin_usingDict(
     dictSize: size_t,
     preferencesPtr: *const LZ4FPreferences,
 ) -> LZ4FErrorCode {
+    if dictSize > c_int::MAX as usize {
+        return ERROR_PARAMETER_INVALID;
+    }
     if dictSize > 0 && dictBuffer.is_null() {
         return ERROR_SRC_PTR_WRONG;
     }
@@ -1442,7 +1664,7 @@ pub unsafe extern "C" fn LZ4F_compressBegin_usingDict(
     if dictSize > 0 {
         let inner = &mut *(ctx.0 as *mut CompressionCtx);
         let dict = slice::from_raw_parts(dictBuffer as *const u8, dictSize);
-        let keep = cmp::min(dict.len(), LZ4_DISTANCE_MAX);
+        let keep = cmp::min(dict.len(), LZ4_HISTORY_MAX);
         inner.dictionary.clear();
         inner
             .dictionary
@@ -1464,13 +1686,13 @@ pub unsafe extern "C" fn LZ4F_createCDict(
     dictBuffer: *const c_void,
     dictSize: size_t,
 ) -> *mut LZ4FCDict {
-    if dictSize > 0 && dictBuffer.is_null() {
+    if dictBuffer.is_null() {
         return ptr::null_mut();
     }
     let mut ctx = CDictCtx::default();
     if dictSize > 0 {
         let dict = slice::from_raw_parts(dictBuffer as *const u8, dictSize);
-        let keep = cmp::min(dict.len(), LZ4_DISTANCE_MAX);
+        let keep = cmp::min(dict.len(), LZ4_HISTORY_MAX);
         ctx.dictionary.extend_from_slice(&dict[dict.len() - keep..]);
     }
     Box::into_raw(Box::new(ctx)) as *mut LZ4FCDict
@@ -1504,14 +1726,24 @@ pub unsafe extern "C" fn LZ4F_compressBegin_usingCDict(
         return LZ4F_compressBegin(ctx, dstBuffer as *mut u8, dstCapacity, preferencesPtr);
     }
     let dict = &*(cdict as *const CDictCtx);
-    LZ4F_compressBegin_usingDict(
+    let result = LZ4F_compressBegin_usingDict(
         ctx,
         dstBuffer,
         dstCapacity,
         dict.dictionary.as_ptr() as *const c_void,
         dict.dictionary.len(),
         preferencesPtr,
-    )
+    );
+    if LZ4F_isError(result) == 0 {
+        // A digested dictionary is reusable across independent blocks.
+        let inner = &mut *(ctx.0 as *mut CompressionCtx);
+        inner.external_dictionary = false;
+        // CDict's HC tables are always prepared at the default HC level.
+        if inner.prefs.compression_level >= 2 && !inner.dictionary.is_empty() {
+            inner.hc_cdict = Some(HcTables::dictionary(&inner.dictionary, false));
+        }
+    }
+    result
 }
 
 /// `LZ4F_compressBound()` :
@@ -1537,17 +1769,32 @@ pub unsafe extern "C" fn LZ4F_compressBound(
     srcSize: size_t,
     preferencesPtr: *const LZ4FPreferences,
 ) -> size_t {
-    let prefs = preferences_from_ptr(preferencesPtr);
-    let checksums = if prefs.block_checksum { 4 } else { 0 };
-    let block_max = block_max_size(prefs.block_size_id);
-    let buffered = if prefs.auto_flush { 0 } else { block_max };
-    let total = srcSize.saturating_add(buffered);
-    let blocks = if total == 0 {
-        1
+    let mut prefs = preferences_from_ptr(preferencesPtr);
+    if preferencesPtr.is_null() {
+        prefs.block_checksum = true;
+        prefs.content_checksum = true;
+    }
+    frame_bound(
+        srcSize,
+        prefs,
+        if prefs.auto_flush { 0 } else { usize::MAX },
+    )
+}
+
+// LZ4F_compressBound_internal counts only blocks emitted by this call.
+fn frame_bound(size: usize, prefs: FramePrefs, buffered: usize) -> usize {
+    let block = block_max_size(prefs.block_size_id);
+    let total = size.saturating_add(buffered.min(block - 1));
+    let full = total / block;
+    let tail = if prefs.auto_flush || size == 0 {
+        total % block
     } else {
-        total.div_ceil(block_max)
+        0
     };
-    total + blocks * (4 + checksums) + 16
+    let blocks = full + usize::from(tail != 0);
+    (full * block + tail)
+        .saturating_add(blocks * (4 + 4 * usize::from(prefs.block_checksum)))
+        .saturating_add(4 + 4 * usize::from(prefs.content_checksum))
 }
 
 /// `LZ4F_compressFrameBound()` :
@@ -1562,7 +1809,9 @@ pub unsafe extern "C" fn LZ4F_compressFrameBound(
     srcSize: size_t,
     preferencesPtr: *const LZ4FPreferences,
 ) -> size_t {
-    LZ4F_compressBound(srcSize, preferencesPtr) + 19 + 4
+    let mut prefs = preferences_from_ptr(preferencesPtr);
+    prefs.auto_flush = true;
+    frame_bound(srcSize, prefs, 0).saturating_add(LZ4F_MAX_FH_SIZE)
 }
 
 /// `LZ4F_compressFrame()` :
@@ -1587,52 +1836,22 @@ pub unsafe extern "C" fn LZ4F_compressFrame(
     if dstBuffer.is_null() || (srcSize > 0 && srcBuffer.is_null()) {
         return ERROR_PARAMETER_NULL;
     }
-    let mut preferences;
-    let begin_preferences = if preferencesPtr.is_null() {
-        ptr::null()
-    } else {
-        preferences = (*preferencesPtr).clone();
-        if preferences.frame_info.content_size != 0 {
-            preferences.frame_info.content_size = srcSize as u64;
-        }
-        &preferences
-    };
     let mut ctx = LZ4FCompressionContext(ptr::null_mut());
     let code = LZ4F_createCompressionContext(&mut ctx, LZ4F_VERSION);
     if LZ4F_isError(code) != 0 {
         return code;
     }
-
-    let dst = dstBuffer as *mut u8;
-    let mut pos = LZ4F_compressBegin(ctx, dst, dstCapacity, begin_preferences);
-    if LZ4F_isError(pos) != 0 {
-        LZ4F_freeCompressionContext(ctx);
-        return pos;
-    }
-    let update = LZ4F_compressUpdate(
+    let result = LZ4F_compressFrame_usingCDict(
         ctx,
-        dst.add(pos),
-        dstCapacity.saturating_sub(pos),
-        srcBuffer as *const u8,
+        dstBuffer,
+        dstCapacity,
+        srcBuffer,
         srcSize,
         ptr::null(),
-    );
-    if LZ4F_isError(update) != 0 {
-        LZ4F_freeCompressionContext(ctx);
-        return update;
-    }
-    pos += update;
-    let end = LZ4F_compressEnd(
-        ctx,
-        dst.add(pos),
-        dstCapacity.saturating_sub(pos),
-        ptr::null(),
+        preferencesPtr,
     );
     LZ4F_freeCompressionContext(ctx);
-    if LZ4F_isError(end) != 0 {
-        return end;
-    }
-    pos + end
+    result
 }
 
 /// `LZ4F_compressFrame_usingCDict()` : stable since v1.10
@@ -1663,7 +1882,32 @@ pub unsafe extern "C" fn LZ4F_compressFrame_usingCDict(
         return ERROR_PARAMETER_NULL;
     }
     let dst = dstBuffer as *mut u8;
-    let mut pos = LZ4F_compressBegin_usingCDict(ctx, dstBuffer, dstCapacity, cdict, preferencesPtr);
+    if dstCapacity < LZ4F_compressFrameBound(srcSize, preferencesPtr) {
+        return ERROR_DST_TOO_SMALL;
+    }
+    // Every preference field is an integer or a repr(u32) enum with a zero variant.
+    let mut prefs = preferencesPtr
+        .as_ref()
+        .cloned()
+        .unwrap_or_else(|| std::mem::zeroed());
+    prefs.auto_flush = 1;
+    let info = &mut prefs.frame_info;
+    if info.content_size != 0 {
+        info.content_size = srcSize as u64;
+    }
+    for id in [
+        BlockSize::Max64KB,
+        BlockSize::Max256KB,
+        BlockSize::Max1MB,
+        BlockSize::Max4MB,
+    ] {
+        if id.get_size() >= srcSize && id.get_size() <= info.block_size_id.get_size() {
+            info.block_size_id = id;
+            info.block_mode = BlockMode::Independent;
+            break;
+        }
+    }
+    let mut pos = LZ4F_compressBegin_usingCDict(ctx, dstBuffer, dstCapacity, cdict, &prefs);
     if LZ4F_isError(pos) != 0 {
         return pos;
     }
@@ -1714,7 +1958,7 @@ pub unsafe extern "C" fn LZ4F_compressUpdate(
     dstCapacity: size_t,
     srcBuffer: *const u8,
     srcSize: size_t,
-    _cOptPtr: *const LZ4FCompressOptions,
+    cOptPtr: *const LZ4FCompressOptions,
 ) -> size_t {
     if ctx.0.is_null() || dstBuffer.is_null() || (srcSize > 0 && srcBuffer.is_null()) {
         return ERROR_PARAMETER_NULL;
@@ -1728,8 +1972,61 @@ pub unsafe extern "C" fn LZ4F_compressUpdate(
     } else {
         &[]
     };
+    let stable = cOptPtr.as_ref().is_some_and(|opt| opt.stable_src != 0);
+    let result = frame_update(
+        inner,
+        src,
+        slice::from_raw_parts_mut(dstBuffer, dstCapacity),
+        false,
+    );
+    if result != 0
+        && LZ4F_isError(result) == 0
+        && !stable
+        && !inner.prefs.block_independent
+        && !inner.buffered_history
+        && inner.last_end != 0
+    {
+        // LZ4F_localSaveDict retains the current prefix, not older extDict bytes.
+        inner.buffered_history = true;
+        if inner.prefs.compression_level >= LZ4HC_CLEVEL_MIN {
+            let keep = if inner.prefix_len < 4 {
+                0
+            } else {
+                inner.prefix_len
+            };
+            inner
+                .dictionary
+                .drain(..inner.dictionary.len().saturating_sub(keep));
+            inner.prefix_len = inner.dictionary.len();
+        }
+    }
+    result
+}
+
+fn frame_update(inner: &mut CompressionCtx, src: &[u8], dst: &mut [u8], raw: bool) -> usize {
+    if dst.len() < frame_bound(src.len(), inner.prefs, inner.pending.len())
+        || (raw && dst.len() < src.len())
+    {
+        return ERROR_DST_TOO_SMALL;
+    }
+    let mut flushed = 0;
+    if inner.raw != raw {
+        flushed = flush_pending(inner, dst);
+        if LZ4F_isError(flushed) != 0 {
+            return flushed;
+        }
+        inner.raw = raw;
+    }
+    let n = buffer_frame_blocks(inner, src, &mut dst[flushed..]);
+    if LZ4F_isError(n) != 0 {
+        n
+    } else {
+        flushed + n
+    }
+}
+
+fn buffer_frame_blocks(inner: &mut CompressionCtx, src: &[u8], dst: &mut [u8]) -> usize {
     let block_max = block_max_size(inner.prefs.block_size_id);
-    let dst = slice::from_raw_parts_mut(dstBuffer, dstCapacity);
     if inner.prefs.auto_flush {
         return compress_frame_update_blocks(inner, src, dst, true);
     }
@@ -1783,6 +2080,20 @@ pub unsafe extern "C" fn LZ4F_compressUpdate(
 }
 
 fn compress_frame_update_block(inner: &mut CompressionCtx, src: &[u8], dst: &mut [u8]) -> size_t {
+    // All blocks entering here were assembled in tmpIn. A saved dictionary
+    // immediately precedes the next buffered block in the C implementation.
+    if inner.buffered_history {
+        inner.last_end = src.as_ptr() as usize;
+        if let Some(stream) = &mut inner.fast {
+            stream.dict_ptr = inner.last_end.wrapping_sub(stream.dict_size as usize);
+        }
+    }
+    let result = compress_buffered_block(inner, src, dst);
+    inner.buffered_history = true;
+    result
+}
+
+fn compress_buffered_block(inner: &mut CompressionCtx, src: &[u8], dst: &mut [u8]) -> size_t {
     match (
         inner.prefs.block_checksum,
         inner.prefs.content_checksum,
@@ -1830,7 +2141,24 @@ fn compress_frame_update_block_flags<
         return ERROR_DST_TOO_SMALL;
     }
 
-    let compressed_len = compress_frame_block(src, &mut dst[4..], &inner.prefs, &inner.dictionary);
+    inner.buffered_history = false;
+    if !BLOCK_INDEPENDENT {
+        if inner.last_end != src.as_ptr() as usize {
+            if inner.last_end != 0 {
+                inner.hc_cdict = None;
+                inner
+                    .dictionary
+                    .drain(..inner.dictionary.len().saturating_sub(inner.prefix_len));
+            }
+            inner.prefix_len = 0;
+        }
+        inner.last_end = (src.as_ptr() as usize).wrapping_add(src.len());
+    }
+    let compressed_len = if inner.raw {
+        None
+    } else {
+        compress_frame_block(inner, src, &mut dst[4..])
+    };
     let (block_len, raw) = match compressed_len {
         Some(len) if len < src.len() => (len, false),
         _ => {
@@ -1845,8 +2173,9 @@ fn compress_frame_update_block_flags<
         inner.content_hasher.update(src);
     }
     inner.total_input = inner.total_input.saturating_add(src.len() as u64);
-    if !BLOCK_INDEPENDENT {
+    if !BLOCK_INDEPENDENT && inner.prefs.compression_level >= LZ4HC_CLEVEL_MIN {
         append_hc_dictionary(&mut inner.dictionary, src);
+        inner.prefix_len = (inner.prefix_len + src.len()).min(inner.dictionary.len());
         inner.external_dictionary = false;
     } else if inner.external_dictionary {
         inner.dictionary.clear();
@@ -1982,100 +2311,7 @@ pub unsafe extern "C" fn LZ4F_uncompressedUpdate(
         &[]
     };
     let dst = slice::from_raw_parts_mut(dstBuffer as *mut u8, dstCapacity);
-    compress_frame_raw_blocks(inner, src, dst)
-}
-
-fn compress_frame_raw_block_flags<
-    const BLOCK_CHECKSUM: bool,
-    const CONTENT_CHECKSUM: bool,
-    const BLOCK_INDEPENDENT: bool,
->(
-    inner: &mut CompressionCtx,
-    src: &[u8],
-    dst: &mut [u8],
-) -> size_t {
-    let checksum_len = if BLOCK_CHECKSUM { 4 } else { 0 };
-    let needed = 4 + src.len() + checksum_len;
-    if dst.len() < needed {
-        return ERROR_DST_TOO_SMALL;
-    }
-    let block_size = (src.len() as u32) | 0x8000_0000;
-    dst[..4].copy_from_slice(&block_size.to_le_bytes());
-    dst[4..4 + src.len()].copy_from_slice(src);
-    if BLOCK_CHECKSUM {
-        let checksum = xxhash32(&dst[4..4 + src.len()], 0);
-        dst[4 + src.len()..needed].copy_from_slice(&checksum.to_le_bytes());
-    }
-    if CONTENT_CHECKSUM {
-        inner.content_hasher.update(src);
-    }
-    inner.total_input = inner.total_input.saturating_add(src.len() as u64);
-    if !BLOCK_INDEPENDENT {
-        append_hc_dictionary(&mut inner.dictionary, src);
-    } else if inner.external_dictionary {
-        inner.dictionary.clear();
-        inner.external_dictionary = false;
-    }
-    needed
-}
-
-fn compress_frame_raw_blocks(inner: &mut CompressionCtx, src: &[u8], dst: &mut [u8]) -> size_t {
-    match (
-        inner.prefs.block_checksum,
-        inner.prefs.content_checksum,
-        inner.prefs.block_independent,
-    ) {
-        (false, false, false) => {
-            compress_frame_raw_blocks_flags::<false, false, false>(inner, src, dst)
-        }
-        (false, false, true) => {
-            compress_frame_raw_blocks_flags::<false, false, true>(inner, src, dst)
-        }
-        (false, true, false) => {
-            compress_frame_raw_blocks_flags::<false, true, false>(inner, src, dst)
-        }
-        (false, true, true) => {
-            compress_frame_raw_blocks_flags::<false, true, true>(inner, src, dst)
-        }
-        (true, false, false) => {
-            compress_frame_raw_blocks_flags::<true, false, false>(inner, src, dst)
-        }
-        (true, false, true) => {
-            compress_frame_raw_blocks_flags::<true, false, true>(inner, src, dst)
-        }
-        (true, true, false) => {
-            compress_frame_raw_blocks_flags::<true, true, false>(inner, src, dst)
-        }
-        (true, true, true) => compress_frame_raw_blocks_flags::<true, true, true>(inner, src, dst),
-    }
-}
-
-fn compress_frame_raw_blocks_flags<
-    const BLOCK_CHECKSUM: bool,
-    const CONTENT_CHECKSUM: bool,
-    const BLOCK_INDEPENDENT: bool,
->(
-    inner: &mut CompressionCtx,
-    src: &[u8],
-    dst: &mut [u8],
-) -> size_t {
-    let block_max = block_max_size(inner.prefs.block_size_id);
-    let mut written = 0usize;
-    for chunk in src.chunks(block_max) {
-        let Some(remaining_dst) = dst.get_mut(written..) else {
-            return ERROR_DST_TOO_SMALL;
-        };
-        let n = compress_frame_raw_block_flags::<BLOCK_CHECKSUM, CONTENT_CHECKSUM, BLOCK_INDEPENDENT>(
-            inner,
-            chunk,
-            remaining_dst,
-        );
-        if LZ4F_isError(n) != 0 {
-            return n;
-        }
-        written += n;
-    }
-    written
+    frame_update(inner, src, dst, true)
 }
 
 /// `LZ4F_flush()` :
@@ -2103,13 +2339,19 @@ pub unsafe extern "C" fn LZ4F_flush(
         return ERROR_PARAMETER_NULL;
     }
     let inner = &mut *(ctx.0 as *mut CompressionCtx);
-    if !inner.started {
-        return ERROR_COMPRESSION_STATE_UNINITIALIZED;
-    }
+    flush_pending(inner, slice::from_raw_parts_mut(dstBuffer, dstCapacity))
+}
+
+fn flush_pending(inner: &mut CompressionCtx, dst: &mut [u8]) -> usize {
     if inner.pending.is_empty() {
         return 0;
     }
-    let dst = slice::from_raw_parts_mut(dstBuffer, dstCapacity);
+    if !inner.started {
+        return ERROR_COMPRESSION_STATE_UNINITIALIZED;
+    }
+    if dst.len() < inner.pending.len() + 8 {
+        return ERROR_DST_TOO_SMALL;
+    }
     let pending = std::mem::take(&mut inner.pending);
     let n = compress_frame_update_block(inner, &pending, dst);
     if LZ4F_isError(n) == 0 {
@@ -2143,31 +2385,11 @@ pub unsafe extern "C" fn LZ4F_compressEnd(
         return ERROR_PARAMETER_NULL;
     }
     let inner = &mut *(ctx.0 as *mut CompressionCtx);
-    if !inner.started {
-        return ERROR_COMPRESSION_STATE_UNINITIALIZED;
-    }
     let footer_len = 4 + if inner.prefs.content_checksum { 4 } else { 0 };
-    if dstCapacity < footer_len {
-        return ERROR_DST_TOO_SMALL;
-    }
     let dst = slice::from_raw_parts_mut(dstBuffer, dstCapacity);
-    let mut pos = 0usize;
-    if !inner.pending.is_empty() {
-        let checksum_len = if inner.prefs.block_checksum { 4 } else { 0 };
-        let max_pending_len = 4 + inner.pending.len() + checksum_len + footer_len;
-        if dstCapacity < max_pending_len {
-            return ERROR_DST_TOO_SMALL;
-        }
-        let pending = std::mem::take(&mut inner.pending);
-        let n = compress_frame_update_block(inner, &pending, dst);
-        if LZ4F_isError(n) != 0 {
-            inner.pending = pending;
-            return n;
-        }
-        pos += n;
-    }
-    if inner.prefs.content_size != 0 && inner.total_input != inner.prefs.content_size {
-        return ERROR_FRAME_SIZE_WRONG;
+    let pos = flush_pending(inner, dst);
+    if LZ4F_isError(pos) != 0 {
+        return pos;
     }
     if dstCapacity - pos < footer_len {
         return ERROR_DST_TOO_SMALL;
@@ -2177,6 +2399,9 @@ pub unsafe extern "C" fn LZ4F_compressEnd(
         dst[pos + 4..pos + 8].copy_from_slice(&inner.content_hasher.digest().to_le_bytes());
     }
     inner.started = false;
+    if inner.prefs.content_size != 0 && inner.total_input != inner.prefs.content_size {
+        return ERROR_FRAME_SIZE_WRONG;
+    }
     pos + footer_len
 }
 
@@ -2207,9 +2432,7 @@ pub unsafe extern "C" fn LZ4F_freeDecompressionContext(
 ) -> LZ4FErrorCode {
     if !ctx.0.is_null() {
         let boxed = Box::from_raw(ctx.0 as *mut DecompressionCtx);
-        let status = decompression_free_status(&boxed);
-        drop(boxed);
-        return status;
+        return boxed.stage as LZ4FErrorCode;
     }
     0
 }
@@ -2219,10 +2442,13 @@ pub unsafe extern "C" fn LZ4F_freeDecompressionContext(
 #[no_mangle]
 pub unsafe extern "C" fn LZ4F_dctx_size(ctx: LZ4FDecompressionContext) -> size_t {
     if ctx.0.is_null() {
-        0
-    } else {
-        std::mem::size_of::<DecompressionCtx>()
+        return 0;
     }
+    let inner = &*(ctx.0 as *const DecompressionCtx);
+    std::mem::size_of::<DecompressionCtx>()
+        + inner.tmp_in.capacity()
+        + inner.tmp_out.capacity()
+        + inner.dictionary.capacity()
 }
 
 /// `LZ4F_getFrameInfo()` :
@@ -2269,74 +2495,40 @@ pub unsafe extern "C" fn LZ4F_getFrameInfo(
         return ERROR_PARAMETER_NULL;
     }
     let inner = &mut *(ctx.0 as *mut DecompressionCtx);
-    if inner.parsed_header {
+    if inner.stage > DStage::StoreFrameHeader {
         *srcSizePtr = 0;
         *frameInfoPtr = frame_info_from_decompression_ctx(inner);
-        return frame_hint(inner);
+        return match frame_decompress(inner, &mut [], &[]) {
+            Ok((_, _, hint)) => hint,
+            Err(code) => code,
+        };
     }
-    if !inner.input.is_empty() {
+    if inner.stage == DStage::StoreFrameHeader {
         *srcSizePtr = 0;
         return ERROR_FRAME_DECODING_ALREADY_STARTED;
     }
-    let src_size = *srcSizePtr;
-    if srcBuffer.is_null() {
+    let h_size = LZ4F_headerSize(srcBuffer as *const c_void, *srcSizePtr);
+    if LZ4F_isError(h_size) != 0 {
         *srcSizePtr = 0;
-        return ERROR_SRC_PTR_WRONG;
+        return h_size;
     }
-    if src_size < 7 {
+    if *srcSizePtr < h_size {
         *srcSizePtr = 0;
         return ERROR_BAD_HEADER;
     }
-    let src = slice::from_raw_parts(srcBuffer, src_size);
-    if is_skippable_magic_prefix(src) {
-        let Some(skip_len) = parse_skippable_frame_len(src) else {
-            return ERROR_BAD_HEADER;
-        };
-        *srcSizePtr = cmp::min(skip_len, src_size);
-        *frameInfoPtr = LZ4FFrameInfo {
-            block_size_id: BlockSize::Default,
-            block_mode: BlockMode::Independent,
-            content_checksum_flag: ContentChecksum::NoChecksum,
-            frame_type: FrameType::SkippableFrame,
-            content_size: 0,
-            dict_id: 0,
-            block_checksum_flag: BlockChecksum::NoBlockChecksum,
-        };
-        return 0;
-    }
-    let (prefs, header_len) = match parse_frame_header(src) {
-        Ok(parsed) => parsed,
+    let src = slice::from_raw_parts(srcBuffer, h_size);
+    let result = decode_frame_header(inner, src, false);
+    *frameInfoPtr = frame_info_from_decompression_ctx(inner);
+    match result {
+        Ok(consumed) => {
+            *srcSizePtr = consumed;
+            LZ4F_BH_SIZE
+        }
         Err(code) => {
             *srcSizePtr = 0;
-            return code;
+            code
         }
-    };
-    if !inner.parsed_header && !inner.done {
-        apply_frame_prefs(inner, prefs);
     }
-    *srcSizePtr = header_len;
-    *frameInfoPtr = LZ4FFrameInfo {
-        block_size_id: block_size_enum(prefs.block_size_id),
-        block_mode: if prefs.block_independent {
-            BlockMode::Independent
-        } else {
-            BlockMode::Linked
-        },
-        content_checksum_flag: if prefs.content_checksum {
-            ContentChecksum::ChecksumEnabled
-        } else {
-            ContentChecksum::NoChecksum
-        },
-        frame_type: FrameType::Frame,
-        content_size: prefs.content_size,
-        dict_id: prefs.dict_id,
-        block_checksum_flag: if prefs.block_checksum {
-            BlockChecksum::BlockChecksumEnabled
-        } else {
-            BlockChecksum::NoBlockChecksum
-        },
-    };
-    0
 }
 
 /// `LZ4F_headerSize()` : v1.9.0+
@@ -2408,170 +2600,60 @@ pub unsafe extern "C" fn LZ4F_decompress(
     if ctx.0.is_null() || dstSizePtr.is_null() || srcSizePtr.is_null() {
         return ERROR_PARAMETER_NULL;
     }
-    // `stable_dst` is an upstream storage optimization. This implementation
-    // keeps linked-block history in `DecompressionCtx::dictionary`, so both
-    // stable and unstable destination modes share the same behavior.
-    let _stable_dst = !dOptPtr.is_null() && (*dOptPtr).stable_dst != 0;
-    let inner = &mut *(ctx.0 as *mut DecompressionCtx);
-    if !dOptPtr.is_null() && (*dOptPtr).skipChecksums != 0 {
-        inner.skip_checksums = true;
-    }
-    let skip_checksums = inner.skip_checksums;
     let src_size = *srcSizePtr;
     let dst_capacity = *dstSizePtr;
     if dst_capacity > 0 && dstBuffer.is_null() {
         return ERROR_PARAMETER_NULL;
     }
-
-    if src_size > 0
-        && dst_capacity > 0
-        && !srcBuffer.is_null()
-        && inner.input.is_empty()
-        && pending_is_empty(inner)
-        && inner.parsed_header
-        && !inner.done
-    {
-        let src = slice::from_raw_parts(srcBuffer, src_size);
-        if let Some(result) = try_copy_raw_block_slice_to_dst(
-            inner,
-            src,
-            slice::from_raw_parts_mut(dstBuffer, dst_capacity),
-            skip_checksums,
-        ) {
-            match result {
-                Ok((consumed, written)) => {
-                    *srcSizePtr = consumed;
-                    *dstSizePtr = written;
-                    if inner.done && pending_is_empty(inner) {
-                        *inner = DecompressionCtx::default();
-                        return 0;
-                    }
-                    return frame_hint(inner);
-                }
-                Err(code) => return code,
-            }
-        }
-        if let Some(result) = try_decompress_frame_block_slice_to_dst(
-            inner,
-            src,
-            slice::from_raw_parts_mut(dstBuffer, dst_capacity),
-            skip_checksums,
-        ) {
-            match result {
-                Ok((consumed, written)) => {
-                    *srcSizePtr = consumed;
-                    *dstSizePtr = written;
-                    if inner.done && pending_is_empty(inner) {
-                        *inner = DecompressionCtx::default();
-                        return 0;
-                    }
-                    return frame_hint(inner);
-                }
-                Err(code) => return code,
-            }
-        }
+    if src_size > 0 && srcBuffer.is_null() {
+        return ERROR_SRC_PTR_WRONG;
     }
-
-    if src_size > 0 {
-        if srcBuffer.is_null() {
-            return ERROR_SRC_PTR_WRONG;
-        }
-        inner
-            .input
-            .extend_from_slice(slice::from_raw_parts(srcBuffer, src_size));
+    *srcSizePtr = 0;
+    *dstSizePtr = 0;
+    let inner = &mut *(ctx.0 as *mut DecompressionCtx);
+    // Once set, checksums stay disabled for the remainder of the frame.
+    if !dOptPtr.is_null() && (*dOptPtr).skipChecksums != 0 {
+        inner.skip_checksums = true;
     }
-
-    if pending_is_empty(inner) && dst_capacity > 0 {
-        if let Err(code) = parse_frame_header_if_available(inner) {
-            return code;
-        }
-        // Drain as many complete blocks from `inner.input` as fit in `dst`
-        // within this single LZ4F_decompress call. Without this loop, each
-        // call processed exactly one block while accumulating leftover input
-        // — so once the slow path ran for any reason (e.g. the first call,
-        // before the header is parsed), `inner.input` was never drained and
-        // the fast slice-to-dst path could not fire on subsequent calls.
-        let dst_slice = slice::from_raw_parts_mut(dstBuffer, dst_capacity);
-        let mut total_written = 0usize;
-        loop {
-            let remaining = &mut dst_slice[total_written..];
-            if remaining.is_empty() {
-                break;
-            }
-            if inner.raw_block_remaining > 0 {
-                match copy_raw_block_from_input_to_dst(inner, remaining, skip_checksums) {
-                    Some(Ok(written)) => {
-                        total_written += written;
-                        if inner.done {
-                            break;
-                        }
-                        if written == 0 {
-                            break;
-                        }
-                        continue;
-                    }
-                    Some(Err(code)) => return code,
-                    None => break,
-                }
-            }
-            match try_decompress_frame_block_to_dst(inner, remaining, skip_checksums) {
-                Some(Ok(written)) => {
-                    total_written += written;
-                    if inner.done {
-                        break;
-                    }
-                    // If the most recent call wrote 0 bytes (e.g. final
-                    // block-zero marker followed by trailer) we still made
-                    // progress on inner state — try once more and let the
-                    // function return None on the next call when truly out
-                    // of complete blocks.
-                    continue;
-                }
-                Some(Err(code)) => return code,
-                None => break,
-            }
-        }
-        if total_written > 0 || inner.done {
-            let consumed = consumed_from_call(inner.done, src_size, inner.input.len());
+    // `stable_dst` is an upstream storage optimization. This implementation
+    // keeps linked-block history in `DecompressionCtx::dictionary`, so both
+    // stable and unstable destination modes share the same behavior.
+    let src: &[u8] = if src_size == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(srcBuffer, src_size)
+    };
+    let dst: &mut [u8] = if dst_capacity == 0 {
+        &mut []
+    } else {
+        slice::from_raw_parts_mut(dstBuffer, dst_capacity)
+    };
+    match frame_decompress(inner, dst, src) {
+        Ok((consumed, written, hint)) => {
             *srcSizePtr = consumed;
-            *dstSizePtr = total_written;
-            if inner.done && pending_is_empty(inner) {
-                *inner = DecompressionCtx::default();
-                return 0;
-            }
-            return frame_hint(inner);
+            *dstSizePtr = written;
+            hint
         }
+        Err(code) => code,
     }
+}
 
-    if let Err(code) = parse_available_frame(inner, skip_checksums) {
-        return code;
+/// Convert the C API's recommended read size into a limit for a single-frame
+/// Read adapter. An upstream hint can include bytes from the next frame.
+/// The context must be live and the hint must be from its last successful call.
+pub(crate) unsafe fn frame_read_limit(ctx: LZ4FDecompressionContext, hint: usize) -> (usize, bool) {
+    let inner = &*ctx.0.cast::<DecompressionCtx>();
+    match inner.stage {
+        // Until magic is known this might be an eight-byte skippable frame.
+        DStage::StoreFrameHeader => (inner.tmp_in_target - inner.tmp_in_size, false),
+        // The upstream hint counts a block checksum twice when buffering.
+        DStage::StoreCBlock => (
+            inner.tmp_in_target - inner.tmp_in_size + LZ4F_BH_SIZE,
+            false,
+        ),
+        DStage::FlushOut => (hint, true),
+        _ => (hint, false),
     }
-    let pending_len = pending_len(inner);
-    let to_copy = cmp::min(dst_capacity, pending_len);
-    if to_copy > 0 {
-        ptr::copy_nonoverlapping(
-            inner.pending.as_ptr().add(inner.pending_pos),
-            dstBuffer,
-            to_copy,
-        );
-        inner.pending_pos += to_copy;
-        if inner.pending_pos == inner.pending.len() {
-            inner.pending.clear();
-            inner.pending_pos = 0;
-        }
-    }
-    *dstSizePtr = to_copy;
-    if pending_is_empty(inner) && !inner.done {
-        if let Err(code) = parse_available_frame(inner, skip_checksums) {
-            return code;
-        }
-    }
-    *srcSizePtr = consumed_from_call(inner.done, src_size, inner.input.len());
-    if inner.done && pending_is_empty(inner) {
-        *inner = DecompressionCtx::default();
-        return 0;
-    }
-    frame_hint(inner)
 }
 
 /// `LZ4F_decompress_usingDict()` : stable since v1.10
@@ -2595,14 +2677,12 @@ pub unsafe extern "C" fn LZ4F_decompress_usingDict(
         return ERROR_SRC_PTR_WRONG;
     }
     let inner = &mut *(ctx.0 as *mut DecompressionCtx);
-    if !inner.parsed_header && dictSize > 0 {
-        let dict = slice::from_raw_parts(dict as *const u8, dictSize);
-        let keep = cmp::min(dict.len(), LZ4_DISTANCE_MAX);
+    if inner.stage <= DStage::Init {
         inner.dictionary.clear();
-        inner
-            .dictionary
-            .extend_from_slice(&dict[dict.len() - keep..]);
-        inner.external_dictionary = true;
+        if dictSize > 0 {
+            let dict = slice::from_raw_parts(dict as *const u8, dictSize);
+            inner.dictionary.extend_from_slice(decode_history(dict));
+        }
     }
     LZ4F_decompress(
         ctx,
@@ -2622,7 +2702,7 @@ pub unsafe extern "C" fn LZ4F_decompress_usingDict(
 #[no_mangle]
 pub unsafe extern "C" fn LZ4F_resetDecompressionContext(ctx: LZ4FDecompressionContext) {
     if !ctx.0.is_null() {
-        *(ctx.0 as *mut DecompressionCtx) = DecompressionCtx::default();
+        reset_decompression_ctx(&mut *(ctx.0 as *mut DecompressionCtx));
     }
 }
 
@@ -2633,7 +2713,7 @@ pub unsafe extern "C" fn LZ4F_resetDecompressionContext(ctx: LZ4FDecompressionCo
 /// with `LZ4_resetStream_fast()`. Release with `LZ4_freeStream()`.
 #[no_mangle]
 pub unsafe extern "C" fn LZ4_createStream() -> *mut LZ4StreamEncode {
-    Box::into_raw(Box::<EncodeStreamCtx>::default()) as *mut LZ4StreamEncode
+    Box::into_raw(Box::<FastStream>::default()) as *mut LZ4StreamEncode
 }
 
 /// Release a streaming compression state previously allocated with
@@ -2643,7 +2723,7 @@ pub unsafe extern "C" fn LZ4_createStream() -> *mut LZ4StreamEncode {
 #[no_mangle]
 pub unsafe extern "C" fn LZ4_freeStream(stream: *mut LZ4StreamEncode) -> c_int {
     if !stream.is_null() {
-        drop(Box::from_raw(stream as *mut EncodeStreamCtx));
+        drop(Box::from_raw(stream as *mut FastStream));
     }
     0
 }
@@ -2663,13 +2743,7 @@ pub unsafe extern "C" fn LZ4_compress_continue(
     srcSize: c_int,
     dstCapacity: c_int,
 ) -> c_int {
-    if stream.is_null() || srcSize < 0 || dstCapacity <= 0 || src.is_null() || dst.is_null() {
-        return 0;
-    }
-    let ctx = &mut *(stream as *mut EncodeStreamCtx);
-    let src_slice = slice::from_raw_parts(src as *const u8, srcSize as usize);
-    let dst_slice = slice::from_raw_parts_mut(dst as *mut u8, dstCapacity as usize);
-    compress_fast_continue_block(ctx, src_slice, dst_slice, 1).map_or(0, |n| n as c_int)
+    LZ4_compress_fast_continue(stream, src, dst, srcSize, dstCapacity, 1)
 }
 
 /// Compress `src` content using data from previously compressed blocks, for
@@ -2706,11 +2780,21 @@ pub unsafe extern "C" fn LZ4_compress_fast_continue(
     dstCapacity: c_int,
     acceleration: c_int,
 ) -> c_int {
-    if stream.is_null() || srcSize < 0 || dstCapacity <= 0 || src.is_null() || dst.is_null() {
+    let Some(src_slice) = block_input(src, srcSize) else {
+        return 0;
+    };
+    if stream.is_null() || dstCapacity <= 0 || dst.is_null() {
         return 0;
     }
-    let ctx = &mut *(stream as *mut EncodeStreamCtx);
-    let src_slice = slice::from_raw_parts(src as *const u8, srcSize as usize);
+    let state = &mut *stream.cast::<FastStream>();
+    let ctx = &mut state.active;
+    if let Some(dict) = state.attached.take() {
+        // Upstream selects prefix mode before looking for an attachment.
+        if ctx.dict_ptr.wrapping_add(ctx.dict_size as usize) != src as usize {
+            *ctx = dict;
+            ctx.attached_dictionary = true;
+        }
+    }
     let dst_slice = slice::from_raw_parts_mut(dst as *mut u8, dstCapacity as usize);
     let acceleration = normalize_acceleration(acceleration);
     compress_fast_continue_block(ctx, src_slice, dst_slice, acceleration).map_or(0, |n| n as c_int)
@@ -2750,10 +2834,12 @@ pub unsafe extern "C" fn LZ4_compress_limitedOutput_continue(
 #[no_mangle]
 pub unsafe extern "C" fn LZ4_resetStream_fast(stream: *mut LZ4StreamEncode) {
     if !stream.is_null() {
-        let ctx = &mut *(stream as *mut EncodeStreamCtx);
-        ctx.dictionary.clear();
+        let state = &mut *stream.cast::<FastStream>();
+        state.attached = None;
+        let ctx = &mut state.active;
+        ctx.dict_ptr = 0;
         ctx.attached_dictionary = false;
-        ctx.hash_table.clear();
+        ctx.hash_table.fill(0);
         ctx.current_offset = 0;
         ctx.dict_size = 0;
     }
@@ -2767,7 +2853,9 @@ pub unsafe extern "C" fn LZ4_resetStream_fast(stream: *mut LZ4StreamEncode) {
 /// warnings in a future version.
 #[no_mangle]
 pub unsafe extern "C" fn LZ4_resetStream(stream: *mut LZ4StreamEncode) {
-    LZ4_resetStream_fast(stream)
+    if !stream.is_null() {
+        ptr::write(stream.cast::<FastStream>(), FastStream::default());
+    }
 }
 
 /// Properly initialize a newly declared `LZ4_stream_t`.
@@ -2793,13 +2881,10 @@ pub unsafe extern "C" fn LZ4_initStream(
     if size < LZ4_sizeofStreamState() as usize {
         return ptr::null_mut();
     }
-    if !(stateBuffer as usize).is_multiple_of(std::mem::align_of::<EncodeStreamCtx>()) {
+    if !(stateBuffer as usize).is_multiple_of(std::mem::align_of::<FastStream>()) {
         return ptr::null_mut();
     }
-    ptr::write(
-        stateBuffer as *mut EncodeStreamCtx,
-        EncodeStreamCtx::default(),
-    );
+    ptr::write(stateBuffer as *mut FastStream, FastStream::default());
     stateBuffer as *mut LZ4StreamEncode
 }
 
@@ -2830,11 +2915,7 @@ pub unsafe extern "C" fn LZ4_resetStreamState(
     state: *mut c_void,
     _inputBuffer: *mut c_char,
 ) -> c_int {
-    if state.is_null() {
-        return 1;
-    }
-    ptr::write(state as *mut EncodeStreamCtx, EncodeStreamCtx::default());
-    0
+    c_int::from(LZ4_initStream(state, LZ4_sizeofStreamState() as usize).is_null())
 }
 
 /// Deprecated: use `LZ4_saveDict()` instead.
@@ -2846,36 +2927,17 @@ pub unsafe extern "C" fn LZ4_slideInputBuffer(state: *mut c_void) -> *mut c_char
     if state.is_null() {
         return ptr::null_mut();
     }
-    let ctx = &mut *(state as *mut EncodeStreamCtx);
-    if ctx.dictionary.is_empty() {
+    let ctx = &mut (*state.cast::<FastStream>()).active;
+    if ctx.dict_size == 0 {
         ptr::null_mut()
     } else {
-        ctx.dictionary.as_mut_ptr() as *mut c_char
+        ctx.history.as_mut_ptr() as *mut c_char
     }
 }
 
-/// Attach a static dictionary stream to a working stream for efficient
-/// re-use.
-///
-/// Rather than re-loading the dictionary buffer into a working context
-/// before each compression, this function introduces a no-copy setup
-/// mechanism in which the working stream references `dictionaryStream`
-/// in-place.
-///
-/// Only states which have been prepared by `LZ4_loadDict()` or
-/// `LZ4_loadDictSlow()` should be expected to work as the dictionary
-/// stream. Alternatively, `dictionaryStream` may be NULL, in which case
-/// any existing dictionary stream is unset.
-///
-/// If a dictionary is provided, it replaces any pre-existing stream
-/// history. The dictionary contents are the only history that can be
-/// referenced and logically immediately precede the data compressed in
-/// the first subsequent compression call.
-///
-/// The dictionary will only remain attached through the first compression
-/// call, at the end of which it is cleared. `dictionaryStream` (and its
-/// source buffer) must remain in-place / accessible / unchanged through
-/// the completion of the compression session.
+/// Attach a snapshot of a dictionary prepared by `LZ4_loadDict()` or
+/// `LZ4_loadDictSlow()` for the next compression call. Passing NULL cancels
+/// the pending attachment without resetting the working stream.
 #[no_mangle]
 pub unsafe extern "C" fn LZ4_attach_dictionary(
     workingStream: *mut LZ4StreamEncode,
@@ -2884,24 +2946,15 @@ pub unsafe extern "C" fn LZ4_attach_dictionary(
     if workingStream.is_null() {
         return;
     }
-    let working = &mut *(workingStream as *mut EncodeStreamCtx);
-    working.dictionary.clear();
-    working.attached_dictionary = false;
-    working.hash_table = vec![0u32; 1 << LZ4_HASH_BITS];
-    working.current_offset = 64 * 1024;
-    working.dict_size = 0;
-    if !dictionaryStream.is_null() {
-        let dictionary = &*(dictionaryStream as *const EncodeStreamCtx);
-        working.dictionary.extend_from_slice(&dictionary.dictionary);
-        working.attached_dictionary = !working.dictionary.is_empty();
-        // The attached dictionary is referenced for the first block only, like
-        // upstream's dictCtx; seed the working table from it so that first block
-        // can match into the dictionary (lz4.c:1654).
-        if working.attached_dictionary {
-            working.dict_size = working.dictionary.len() as u32;
-            fast_stream_seed_dict(working);
-        }
+    if ptr::eq(workingStream, dictionaryStream) {
+        return;
     }
+    let working = &mut *workingStream.cast::<FastStream>();
+    working.attached = dictionaryStream
+        .cast::<FastStream>()
+        .as_ref()
+        .filter(|dict| dict.active.dict_size != 0)
+        .map(|dict| dict.active.clone());
 }
 
 /// Reference a static dictionary into an `LZ4_stream_t`.
@@ -2921,27 +2974,28 @@ pub unsafe extern "C" fn LZ4_loadDict(
     dictionary: *const c_char,
     dictSize: c_int,
 ) -> c_int {
-    if stream.is_null() || dictSize < 0 || (dictSize > 0 && dictionary.is_null()) {
+    load_fast_dict(stream, dictionary, dictSize, false)
+}
+
+unsafe fn load_fast_dict(
+    stream: *mut LZ4StreamEncode,
+    dictionary: *const c_char,
+    size: c_int,
+    slow: bool,
+) -> c_int {
+    if stream.is_null() || size < 0 || (size > 0 && dictionary.is_null()) {
         return 0;
     }
-    let ctx = &mut *(stream as *mut EncodeStreamCtx);
-    // Mirror LZ4_loadDict_internal (lz4.c:1583): reset the stream, then always
-    // advance currentOffset by a whole 64 KiB window so later
-    // LZ4_compress_fast_continue() calls can use noDictIssue even when the
-    // dictionary isn't a full 64 KiB.
-    ctx.dictionary.clear();
-    ctx.attached_dictionary = false;
-    ctx.hash_table = vec![0u32; 1 << LZ4_HASH_BITS];
-    ctx.current_offset = 64 * 1024;
-    ctx.dict_size = 0;
-    if dictSize as usize >= HASH_UNIT {
-        let dict = slice::from_raw_parts(dictionary as *const u8, dictSize as usize);
-        let keep = cmp::min(dict.len(), LZ4_DISTANCE_MAX);
-        ctx.dictionary.extend_from_slice(&dict[dict.len() - keep..]);
-        ctx.dict_size = ctx.dictionary.len() as u32;
-        fast_stream_seed_dict(ctx);
-    }
-    ctx.dictionary.len() as c_int
+    let state = &mut *stream.cast::<FastStream>();
+    state.attached = None;
+    let ctx = &mut state.active;
+    let dict = if size == 0 {
+        &[][..]
+    } else {
+        slice::from_raw_parts(dictionary.cast(), size as usize)
+    };
+    ctx.load_dict(dict, slow);
+    ctx.dict_size as c_int
 }
 
 /// Same as `LZ4_loadDict()`, but uses a bit more CPU to reference the
@@ -2959,7 +3013,7 @@ pub unsafe extern "C" fn LZ4_loadDictSlow(
     dictionary: *const c_char,
     dictSize: c_int,
 ) -> c_int {
-    LZ4_loadDict(stream, dictionary, dictSize)
+    load_fast_dict(stream, dictionary, dictSize, true)
 }
 
 /// Save the last 64 KB of stream history into a safe buffer.
@@ -2981,27 +3035,16 @@ pub unsafe extern "C" fn LZ4_saveDict(
     if stream.is_null() || maxDictSize < 0 || (maxDictSize > 0 && safeBuffer.is_null()) {
         return 0;
     }
-    let ctx = &mut *(stream as *mut EncodeStreamCtx);
-    let keep = cmp::min(
-        ctx.dictionary.len(),
-        cmp::min(maxDictSize as usize, LZ4_DISTANCE_MAX),
-    );
-    if keep > 0 {
-        ptr::copy_nonoverlapping(
-            ctx.dictionary[ctx.dictionary.len() - keep..].as_ptr(),
-            safeBuffer as *mut u8,
-            keep,
-        );
-        ctx.dictionary = ctx.dictionary[ctx.dictionary.len() - keep..].to_vec();
-        ctx.attached_dictionary = false;
-    } else {
-        ctx.dictionary.clear();
-        ctx.attached_dictionary = false;
+    let ctx = &mut (*stream.cast::<FastStream>()).active;
+    let len = ctx.dict_size as usize;
+    let keep = len.min(maxDictSize as usize);
+    ctx.history.copy_within(len - keep..len, 0);
+    if keep != 0 {
+        ptr::copy(ctx.history.as_ptr(), safeBuffer.cast(), keep);
     }
-    // Mirror upstream LZ4_saveDict: dictSize becomes the retained size.
-    // currentOffset and the hash table are left untouched — absolute indices
-    // stay valid because the retained bytes are the same trailing window.
-    ctx.dict_size = ctx.dictionary.len() as u32;
+    ctx.dict_size = keep as u32;
+    ctx.dict_ptr = safeBuffer as usize;
+    ctx.attached_dictionary = false;
     keep as c_int
 }
 
@@ -3028,6 +3071,238 @@ pub unsafe extern "C" fn LZ4_freeStreamHC(stream: *mut LZ4StreamHC) -> c_int {
     0
 }
 
+impl HcStreamCtx {
+    fn compress_next(
+        &mut self,
+        src: &[u8],
+        dst: &mut [u8],
+        level: c_int,
+        fill: bool,
+    ) -> Option<(usize, usize)> {
+        let prefix_len = self.prefix_len();
+        let mid = normalize_hc_level(level) <= 2;
+        // LZ4HC_compress_generic_dictCtx copies the tables only for a large
+        // first block with a compatible strategy. Otherwise probe separately.
+        if self.attached_dictionary
+            && prefix_len == 0
+            && src.len() > 4096
+            && mid == self.attached_mid
+        {
+            self.attached_dictionary = false;
+            self.ext_len = self.history_len;
+            // Keep the original address for overlap checks on later blocks.
+            self.dict_start = self.attached_end.wrapping_sub(self.ext_len);
+            self.dict_limit += self.ext_len;
+        }
+        let attached = self.attached_dictionary.then(|| {
+            let len = self.history_len.saturating_sub(prefix_len);
+            HcTables::dictionary(&self.history[..len], self.attached_mid)
+        });
+        self.end = self.end.wrapping_add(src.len());
+        let result = if mid {
+            let history = self.history();
+            let full = [history, src].concat();
+            let base = history.len();
+            let prefix = base.saturating_sub(prefix_len);
+            let table = self.mid.get_or_insert_with(|| {
+                let mut table = MidTables::new();
+                if attached.is_none() {
+                    fill_lz4mid_dict_table(&mut table, &full, base);
+                }
+                table
+            });
+            table.rebase(base, full.len());
+            compress_mid_table(&full, dst, base, prefix, fill, table, attached.as_ref())
+        } else {
+            self.mid = None;
+            compress_block_hc_with_dict_generic(
+                HcPrefix {
+                    len: prefix_len,
+                    attached: attached.as_ref(),
+                },
+                src,
+                dst,
+                self.history(),
+                level,
+                self.favor_dec_speed,
+                fill,
+            )
+        };
+        self.append_history(src);
+        if result.is_none() {
+            self.dirty = true;
+        }
+        result
+    }
+
+    /// `end - prefixStart`.
+    fn prefix_len(&self) -> usize {
+        self.end.wrapping_sub(self.prefix_start)
+    }
+
+    /// Bytes of the stream's own window (`extDict ++ prefix`), excluding any
+    /// attached dictionary.
+    fn own_len(&self) -> usize {
+        self.ext_len.saturating_add(self.prefix_len())
+    }
+
+    fn history(&self) -> &[u8] {
+        &self.history[..self.history_len]
+    }
+
+    /// Keep only the trailing `keep` bytes of `history`.
+    fn keep_history_tail(&mut self, keep: usize) {
+        if keep < self.history_len {
+            self.history
+                .copy_within(self.history_len - keep..self.history_len, 0);
+            self.history_len = keep;
+        }
+    }
+
+    /// Append `src` to the history window, keeping the trailing 64 KiB.
+    fn append_history(&mut self, src: &[u8]) {
+        let n = src.len();
+        if n >= LZ4_HISTORY_MAX {
+            self.history.copy_from_slice(&src[n - LZ4_HISTORY_MAX..]);
+            self.history_len = LZ4_HISTORY_MAX;
+            return;
+        }
+        let keep = cmp::min(self.history_len, LZ4_HISTORY_MAX - n);
+        self.keep_history_tail(keep);
+        self.history[keep..keep + n].copy_from_slice(src);
+        self.history_len = keep + n;
+    }
+
+    /// Forget the attached dictionary (upstream `dictCtx = NULL`).
+    fn drop_attached(&mut self) {
+        if self.attached_dictionary {
+            let keep = cmp::min(self.history_len, self.own_len());
+            self.keep_history_tail(keep);
+            self.attached_dictionary = false;
+        }
+    }
+
+    /// `LZ4_initStreamHC()` + `LZ4_setCompressionLevel()`.
+    fn init_stream(&mut self, compression_level: c_int) {
+        *self = HcStreamCtx::default();
+        self.compression_level = normalize_hc_level(compression_level);
+    }
+
+    /// `LZ4HC_init_internal()` (lz4hc.c:242): restart the window at `start`.
+    /// The attached dictionary (if any) is unaffected, like upstream's
+    /// `dictCtx`.
+    fn init_internal(&mut self, start: usize) {
+        let own = cmp::min(self.history_len, self.own_len());
+        if self.attached_dictionary {
+            // Keep only the leading (dictionary) part of the history.
+            self.history_len -= own;
+        } else {
+            self.history_len = 0;
+        }
+        let mut new_starting_offset = self.prefix_len().wrapping_add(self.dict_limit);
+        if new_starting_offset > (1 << 30) {
+            new_starting_offset = 0;
+        }
+        new_starting_offset += 64 * 1024;
+        self.prefix_start = start;
+        self.end = start;
+        self.dict_start = start;
+        self.dict_limit = new_starting_offset;
+        self.ext_len = 0;
+    }
+
+    /// `LZ4_resetStreamHC_fast()` (lz4hc.c:1644).
+    fn reset_fast(&mut self, compression_level: c_int) {
+        if self.dirty {
+            self.init_stream(LZ4HC_CLEVEL_DEFAULT);
+        } else {
+            self.dict_limit = self.dict_limit.wrapping_add(self.prefix_len());
+            self.prefix_start = 0;
+            self.end = 0;
+            self.ext_len = 0;
+            self.history_len = 0;
+            self.mid = None;
+            self.attached_dictionary = false;
+        }
+        self.compression_level = normalize_hc_level(compression_level);
+    }
+
+    /// `LZ4HC_setExternalDict()` (lz4hc.c:1709): the current prefix becomes
+    /// the only external dictionary segment; any previous extDict (and the
+    /// attached dictionary) is lost.
+    fn set_external_dict(&mut self, new_block: usize) {
+        let prefix_len = self.prefix_len();
+        let keep = cmp::min(self.history_len, prefix_len);
+        self.keep_history_tail(keep);
+        self.attached_dictionary = false;
+        self.dict_start = self.prefix_start;
+        self.ext_len = prefix_len;
+        self.dict_limit = self.dict_limit.wrapping_add(prefix_len);
+        self.prefix_start = new_block;
+        self.end = new_block;
+    }
+
+    /// Load `len` trailing bytes of the current history as a fresh dictionary
+    /// located at address `addr` (the `LZ4_loadDictHC()` call made by the
+    /// overflow check of `LZ4_compressHC_continue_generic()`).
+    fn load_dict_from_history_tail(&mut self, addr: usize, len: usize) {
+        let keep = cmp::min(len, self.history_len);
+        self.keep_history_tail(keep);
+        self.mid = None;
+        // LZ4_initStreamHC() (keeping the level) + LZ4HC_init_internal(addr).
+        self.favor_dec_speed = false;
+        self.dirty = false;
+        self.attached_dictionary = false;
+        self.prefix_start = addr;
+        self.dict_start = addr;
+        self.ext_len = 0;
+        self.dict_limit = 64 * 1024;
+        self.end = addr.wrapping_add(len);
+    }
+
+    /// The contiguity / overlap bookkeeping of
+    /// `LZ4_compressHC_continue_generic()` (lz4hc.c:1730), up to the call into
+    /// `LZ4HC_compress_generic()`.
+    fn prepare_continue(&mut self, src: usize, src_size: usize) {
+        // auto-init if forgotten
+        if self.prefix_start == 0 {
+            self.init_internal(src);
+        }
+
+        // Check overflow
+        if self.prefix_len().wrapping_add(self.dict_limit) > (2 << 30) {
+            let dict_size = cmp::min(self.prefix_len(), 64 * 1024);
+            self.load_dict_from_history_tail(self.end.wrapping_sub(dict_size), dict_size);
+        }
+
+        // Check if blocks follow each other
+        if src != self.end {
+            self.set_external_dict(src);
+        }
+
+        // Check overlapping input/dictionary space
+        let mut source_end = src.wrapping_add(src_size);
+        let dict_begin = self.dict_start;
+        let dict_end = self.dict_start.wrapping_add(self.ext_len);
+        if source_end > dict_begin && src < dict_end {
+            if source_end > dict_end {
+                source_end = dict_end;
+            }
+            let cut = source_end - self.dict_start;
+            self.ext_len -= cut;
+            self.dict_start += cut;
+            // invalidate dictionary if it's too small
+            if self.ext_len < 4 {
+                self.ext_len = 0;
+                self.dict_start = self.prefix_start;
+            }
+            self.attached_dictionary = false;
+            let keep = cmp::min(self.history_len, self.own_len());
+            self.keep_history_tail(keep);
+        }
+    }
+}
+
 /// Quickly prepare an `LZ4_streamHC_t` for a new compression.
 ///
 /// When an `LZ4_streamHC_t` is known to be in an internally coherent state,
@@ -3045,10 +3320,7 @@ pub unsafe extern "C" fn LZ4_freeStreamHC(stream: *mut LZ4StreamHC) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn LZ4_resetStreamHC_fast(stream: *mut LZ4StreamHC, compressionLevel: c_int) {
     if !stream.is_null() {
-        let ctx = &mut *(stream as *mut HcStreamCtx);
-        ctx.compression_level = normalize_hc_level(compressionLevel);
-        ctx.dictionary.clear();
-        ctx.attached_dictionary = false;
+        (*(stream as *mut HcStreamCtx)).reset_fast(compressionLevel);
     }
 }
 
@@ -3063,11 +3335,10 @@ pub unsafe extern "C" fn LZ4_resetStreamHC_fast(stream: *mut LZ4StreamHC, compre
 /// will generate deprecation warnings in a future version.
 #[no_mangle]
 pub unsafe extern "C" fn LZ4_resetStreamHC(stream: *mut LZ4StreamHC, compressionLevel: c_int) {
-    if !stream.is_null() {
-        let ctx = &mut *(stream as *mut HcStreamCtx);
-        *ctx = HcStreamCtx::default();
-        ctx.compression_level = normalize_hc_level(compressionLevel);
+    if LZ4_initStreamHC(stream as *mut c_void, LZ4_sizeofStreamStateHC() as size_t).is_null() {
+        return;
     }
+    LZ4_setCompressionLevel(stream, compressionLevel);
 }
 
 /// Initialize an `LZ4_streamHC_t` placed in a user-provided buffer.
@@ -3086,6 +3357,8 @@ pub unsafe extern "C" fn LZ4_initStreamHC(buffer: *mut c_void, size: size_t) -> 
     if !(buffer as usize).is_multiple_of(std::mem::align_of::<HcStreamCtx>()) {
         return ptr::null_mut();
     }
+    // `HcStreamCtx` owns no heap memory, so overwriting a previously
+    // initialized state does not leak.
     ptr::write(buffer as *mut HcStreamCtx, HcStreamCtx::default());
     buffer as *mut LZ4StreamHC
 }
@@ -3141,13 +3414,24 @@ pub unsafe extern "C" fn LZ4_attach_HC_dictionary(
         return;
     }
     let working = &mut *(working_stream as *mut HcStreamCtx);
-    working.dictionary.clear();
-    working.attached_dictionary = false;
-    if !dictionary_stream.is_null() {
-        let dictionary = &*(dictionary_stream as *const HcStreamCtx);
-        working.dictionary.extend_from_slice(&dictionary.dictionary);
-        working.attached_dictionary = !working.dictionary.is_empty();
+    working.drop_attached();
+    if dictionary_stream.is_null() || ptr::eq(dictionary_stream, working_stream) {
+        return;
     }
+    let dictionary = &*(dictionary_stream as *const HcStreamCtx);
+    if dictionary.history_len == 0 {
+        return;
+    }
+    // history := dictionary ++ (working's own window), trailing 64 KiB.
+    let own = cmp::min(working.history_len, working.own_len());
+    let mut combined = Vec::with_capacity(dictionary.history_len + own);
+    combined.extend_from_slice(dictionary.history());
+    combined.extend_from_slice(&working.history[working.history_len - own..working.history_len]);
+    working.history_len = 0;
+    working.append_history(&combined);
+    working.attached_dictionary = true;
+    working.attached_end = dictionary.end;
+    working.attached_mid = dictionary.compression_level <= 2;
 }
 
 /// Load an initial "fictional block" as a dictionary into an HC stream.
@@ -3165,14 +3449,22 @@ pub unsafe extern "C" fn LZ4_loadDictHC(
         return 0;
     }
     let ctx = &mut *(stream as *mut HcStreamCtx);
-    let keep = cmp::min(dictSize as usize, LZ4_DISTANCE_MAX);
-    ctx.dictionary.clear();
-    ctx.attached_dictionary = false;
-    if keep > 0 {
-        let dict = slice::from_raw_parts(dictionary as *const u8, dictSize as usize);
-        ctx.dictionary.extend_from_slice(&dict[dict.len() - keep..]);
+    let mut dict_addr = dictionary as usize;
+    let mut dict_size = dictSize as usize;
+    if dict_size > LZ4_HISTORY_MAX {
+        dict_addr += dict_size - LZ4_HISTORY_MAX;
+        dict_size = LZ4_HISTORY_MAX;
     }
-    keep as c_int
+    // need a full initialization (lz4hc.c:1687)
+    let level = ctx.compression_level;
+    ctx.init_stream(level);
+    ctx.init_internal(dict_addr);
+    ctx.end = dict_addr.wrapping_add(dict_size);
+    if dict_size > 0 {
+        let dict = slice::from_raw_parts(dict_addr as *const u8, dict_size);
+        ctx.append_history(dict);
+    }
+    dict_size as c_int
 }
 
 /// Save HC stream history content (up to 64 KB) into a user-provided
@@ -3188,32 +3480,48 @@ pub unsafe extern "C" fn LZ4_saveDictHC(
     safeBuffer: *mut c_char,
     maxDictSize: c_int,
 ) -> c_int {
-    if stream.is_null() || maxDictSize < 0 || (maxDictSize > 0 && safeBuffer.is_null()) {
+    if stream.is_null() {
         return 0;
     }
     let ctx = &mut *(stream as *mut HcStreamCtx);
-    if maxDictSize < 4 {
-        ctx.dictionary.clear();
-        ctx.attached_dictionary = false;
+    // Mirror lz4hc.c:1791: only the current prefix can be saved.
+    let prefix_size = ctx.prefix_len();
+    let mut dict_size = maxDictSize;
+    if dict_size > LZ4_HISTORY_MAX as c_int {
+        dict_size = LZ4_HISTORY_MAX as c_int;
+    }
+    if dict_size < 4 {
+        dict_size = 0;
+    }
+    let mut dict_size = dict_size as usize;
+    if dict_size > prefix_size {
+        dict_size = prefix_size;
+    }
+    if dict_size > 0 && safeBuffer.is_null() {
         return 0;
     }
-    let keep = cmp::min(
-        ctx.dictionary.len(),
-        cmp::min(maxDictSize as usize, LZ4_DISTANCE_MAX),
-    );
-    if keep > 0 {
-        ptr::copy_nonoverlapping(
-            ctx.dictionary[ctx.dictionary.len() - keep..].as_ptr(),
-            safeBuffer as *mut u8,
-            keep,
-        );
-        ctx.dictionary = ctx.dictionary[ctx.dictionary.len() - keep..].to_vec();
-        ctx.attached_dictionary = false;
-    } else {
-        ctx.dictionary.clear();
-        ctx.attached_dictionary = false;
+    if dict_size > ctx.history_len {
+        // Cannot happen for a coherent state (the history always holds the
+        // trailing bytes of the prefix); never read beyond what we have.
+        dict_size = ctx.history_len;
     }
-    keep as c_int
+    if dict_size > 0 {
+        ptr::copy(
+            ctx.history[ctx.history_len - dict_size..ctx.history_len].as_ptr(),
+            safeBuffer as *mut u8,
+            dict_size,
+        );
+    }
+    let end_index = prefix_size.wrapping_add(ctx.dict_limit);
+    ctx.keep_history_tail(dict_size);
+    ctx.attached_dictionary = false;
+    let safe = safeBuffer as usize;
+    ctx.end = if safe == 0 { 0 } else { safe + dict_size };
+    ctx.prefix_start = safe;
+    ctx.dict_limit = end_index.wrapping_sub(dict_size);
+    ctx.ext_len = 0;
+    ctx.dict_start = ctx.prefix_start;
+    dict_size as c_int
 }
 
 /// Compress a block of data using LZ4-HC streaming, using previous blocks
@@ -3237,57 +3545,47 @@ pub unsafe extern "C" fn LZ4_compress_HC_continue(
     srcSize: c_int,
     maxDstSize: c_int,
 ) -> c_int {
+    let Some(src_slice) = block_input(src, srcSize) else {
+        return 0;
+    };
     if stream.is_null() {
         return 0;
     }
     let ctx = &mut *(stream as *mut HcStreamCtx);
-    if srcSize < 0 || maxDstSize <= 0 || src.is_null() || dst.is_null() {
+    if maxDstSize <= 0 || dst.is_null() {
         return 0;
     }
-    let src_slice = slice::from_raw_parts(src as *const u8, srcSize as usize);
+    ctx.prepare_continue(src as usize, srcSize as usize);
     let dst_slice = slice::from_raw_parts_mut(dst as *mut u8, maxDstSize as usize);
-    compress_hc_stream_block(
-        ctx,
-        src_slice,
-        dst_slice,
-        ctx.compression_level,
-        ctx.favor_dec_speed,
-    )
+    let level = ctx.compression_level;
+    compress_hc_stream_block(ctx, src_slice, dst_slice, level)
 }
 
-/// Internal helper: compress one block through an HC streaming context and
-/// then append the just-compressed input to the context's dictionary
-/// window. Shared by `LZ4_compress_HC_continue()` and the deprecated
-/// `LZ4_compressHC2_*` entry points.
+/// Internal helper mirroring `LZ4HC_compress_generic()` on a streaming
+/// context (lz4hc.c:1490-1465): handles the attached dictionary window,
+/// advances `end` by the whole input, compresses against the current
+/// history and appends the input to it. Shared by
+/// `LZ4_compress_HC_continue()`, the one-shot `extStateHC` functions and the
+/// deprecated `LZ4_compressHC2_*` entry points (which, like upstream, skip
+/// the contiguity bookkeeping of `prepare_continue()`).
 fn compress_hc_stream_block(
     ctx: &mut HcStreamCtx,
     src: &[u8],
     dst: &mut [u8],
     compression_level: c_int,
-    favor_dec_speed: bool,
 ) -> c_int {
-    let written = if ctx.dictionary.is_empty() {
-        compress_block_hc(src, dst, compression_level, favor_dec_speed)
-    } else {
-        compress_block_hc_with_dict(
-            src,
-            dst,
-            &ctx.dictionary,
-            compression_level,
-            favor_dec_speed,
-        )
+    if src.len() > LZ4_MAX_INPUT_SIZE as usize || dst.is_empty() {
+        return 0;
     }
-    .map_or(0, |n| n as c_int);
-    if written > 0 && !src.is_empty() {
-        if ctx.attached_dictionary {
-            ctx.dictionary.clear();
-            append_hc_dictionary(&mut ctx.dictionary, src);
-            ctx.attached_dictionary = false;
-        } else {
-            append_hc_dictionary(&mut ctx.dictionary, src);
-        }
+    if src.is_empty() {
+        dst[0] = 0;
+        return 1;
     }
-    written
+    if ctx.attached_dictionary && ctx.own_len() >= 64 * 1024 {
+        ctx.drop_attached();
+    }
+    ctx.compress_next(src, dst, compression_level, false)
+        .map_or(0, |(n, _)| n as c_int)
 }
 
 /// Similar to `LZ4_compress_HC_continue()`, but reads as much data as
@@ -3309,54 +3607,37 @@ pub unsafe extern "C" fn LZ4_compress_HC_continue_destSize(
         return 0;
     }
     let ctx = &mut *(stream as *mut HcStreamCtx);
-    let original = if !srcSizePtr.is_null() {
-        *srcSizePtr
-    } else {
-        0
-    };
-    if src.is_null()
-        || dst.is_null()
+    if dst.is_null()
         || srcSizePtr.is_null()
+        || (*srcSizePtr != 0 && src.is_null())
         || *srcSizePtr < 0
         || targetDstSize <= 0
     {
         return 0;
     }
-    let src_slice = slice::from_raw_parts(src as *const u8, *srcSizePtr as usize);
+    let src_len = *srcSizePtr as usize;
+    ctx.prepare_continue(src as usize, src_len);
+    if src_len > LZ4_MAX_INPUT_SIZE as usize {
+        return 0;
+    }
     let dst_slice = slice::from_raw_parts_mut(dst as *mut u8, targetDstSize as usize);
-    let result = if ctx.dictionary.is_empty() {
-        compress_hc_dest_size(
-            src_slice,
-            dst_slice,
-            ctx.compression_level,
-            ctx.favor_dec_speed,
-        )
-    } else {
-        compress_hc_dest_size_with_dict(
-            src_slice,
-            dst_slice,
-            &ctx.dictionary,
-            ctx.compression_level,
-            ctx.favor_dec_speed,
-        )
-    };
-    let Some((consumed, written_usize)) = result else {
+    if src_len == 0 {
+        dst_slice[0] = 0;
+        return 1;
+    }
+    let src_slice = slice::from_raw_parts(src as *const u8, src_len);
+    if ctx.attached_dictionary && ctx.own_len() >= 64 * 1024 {
+        ctx.drop_attached();
+    }
+    // Upstream advances `end` by the whole input before compressing
+    // (lz4hc.c:1440), even if only part of it is consumed.
+    let Some((written, consumed)) =
+        ctx.compress_next(src_slice, dst_slice, ctx.compression_level, true)
+    else {
         return 0;
     };
     *srcSizePtr = consumed as c_int;
-    let written = written_usize as c_int;
-    if written > 0 && !src.is_null() && !srcSizePtr.is_null() && *srcSizePtr > 0 {
-        let consumed = cmp::min(*srcSizePtr, original) as usize;
-        let src_slice = slice::from_raw_parts(src as *const u8, consumed);
-        if ctx.attached_dictionary {
-            ctx.dictionary.clear();
-            append_hc_dictionary(&mut ctx.dictionary, src_slice);
-            ctx.attached_dictionary = false;
-        } else {
-            append_hc_dictionary(&mut ctx.dictionary, src_slice);
-        }
-    }
-    written
+    written as c_int
 }
 
 /// Deprecated: use `LZ4_compress_HC_continue()` instead.
@@ -3392,6 +3673,10 @@ pub unsafe extern "C" fn LZ4_compressHC_limitedOutput_continue(
 ///
 /// Compresses one block using HC streaming with an explicit compression
 /// level; `dst` capacity is implicitly set to `LZ4_compressBound(srcSize)`.
+///
+/// Like upstream, this calls straight into the HC compressor without the
+/// contiguity check of `LZ4_compress_HC_continue()`: `src` is presumed to
+/// directly follow the previous block.
 #[no_mangle]
 pub unsafe extern "C" fn LZ4_compressHC2_continue(
     stream: *mut c_void,
@@ -3400,10 +3685,13 @@ pub unsafe extern "C" fn LZ4_compressHC2_continue(
     srcSize: c_int,
     cLevel: c_int,
 ) -> c_int {
+    let Some(src_slice) = block_input(src, srcSize) else {
+        return 0;
+    };
     if stream.is_null() {
         return 0;
     }
-    if srcSize < 0 || src.is_null() || dst.is_null() {
+    if dst.is_null() {
         return 0;
     }
     let bound = LZ4_compressBound(srcSize);
@@ -3411,21 +3699,14 @@ pub unsafe extern "C" fn LZ4_compressHC2_continue(
         return 0;
     }
     let ctx = &mut *(stream as *mut HcStreamCtx);
-    let src_slice = slice::from_raw_parts(src as *const u8, srcSize as usize);
     let dst_slice = slice::from_raw_parts_mut(dst as *mut u8, bound as usize);
-    compress_hc_stream_block(
-        ctx,
-        src_slice,
-        dst_slice,
-        normalize_hc_level(cLevel),
-        ctx.favor_dec_speed,
-    )
+    compress_hc_stream_block(ctx, src_slice, dst_slice, normalize_hc_level(cLevel))
 }
 
 /// Deprecated: use `LZ4_compress_HC_continue()` instead.
 ///
 /// Compresses one block using HC streaming with an explicit compression
-/// level and an output size limit.
+/// level and an output size limit. See `LZ4_compressHC2_continue()`.
 #[no_mangle]
 pub unsafe extern "C" fn LZ4_compressHC2_limitedOutput_continue(
     stream: *mut c_void,
@@ -3435,22 +3716,18 @@ pub unsafe extern "C" fn LZ4_compressHC2_limitedOutput_continue(
     maxDstSize: c_int,
     cLevel: c_int,
 ) -> c_int {
+    let Some(src_slice) = block_input(src, srcSize) else {
+        return 0;
+    };
     if stream.is_null() {
         return 0;
     }
-    if srcSize < 0 || maxDstSize <= 0 || src.is_null() || dst.is_null() {
+    if maxDstSize <= 0 || dst.is_null() {
         return 0;
     }
     let ctx = &mut *(stream as *mut HcStreamCtx);
-    let src_slice = slice::from_raw_parts(src as *const u8, srcSize as usize);
     let dst_slice = slice::from_raw_parts_mut(dst as *mut u8, maxDstSize as usize);
-    compress_hc_stream_block(
-        ctx,
-        src_slice,
-        dst_slice,
-        normalize_hc_level(cLevel),
-        ctx.favor_dec_speed,
-    )
+    compress_hc_stream_block(ctx, src_slice, dst_slice, normalize_hc_level(cLevel))
 }
 
 /// Deprecated: use `LZ4_createStreamHC()` instead.
@@ -3463,11 +3740,12 @@ pub extern "C" fn LZ4_sizeofStreamStateHC() -> c_int {
 
 /// Deprecated: use `LZ4_createStreamHC()` instead.
 ///
-/// Obsolete HC streaming constructor; the `inputBuffer` argument is
-/// ignored and preserved only for ABI compatibility.
+/// Obsolete HC streaming constructor; the window starts at `inputBuffer`.
 #[no_mangle]
-pub unsafe extern "C" fn LZ4_createHC(_inputBuffer: *const c_char) -> *mut c_void {
-    LZ4_createStreamHC() as *mut c_void
+pub unsafe extern "C" fn LZ4_createHC(inputBuffer: *const c_char) -> *mut c_void {
+    let stream = LZ4_createStreamHC();
+    (*(stream as *mut HcStreamCtx)).init_internal(inputBuffer as usize);
+    stream as *mut c_void
 }
 
 /// Deprecated: use `LZ4_freeStreamHC()` instead.
@@ -3478,38 +3756,38 @@ pub unsafe extern "C" fn LZ4_freeHC(stream: *mut c_void) -> c_int {
 
 /// Deprecated: use `LZ4_saveDictHC()` instead.
 ///
-/// Obsolete HC streaming helper preserved for ABI compatibility. As noted
-/// in upstream, this function truncates the history of the stream rather
-/// than preserving a window-sized chunk of history.
+/// Obsolete HC streaming helper preserved for ABI compatibility. Mirrors
+/// lz4hc.c:2248: returns the address of the start of the current window in
+/// the caller's buffer (`prefixStart - dictLimit + lowLimit`, i.e. the
+/// caller's own memory, never stream-internal storage), then performs
+/// `LZ4_resetStreamHC_fast()`. As noted in upstream, this truncates the
+/// history of the stream rather than preserving a window-sized chunk.
 #[no_mangle]
 pub unsafe extern "C" fn LZ4_slideInputBufferHC(stream: *mut c_void) -> *mut c_char {
     if stream.is_null() {
         return ptr::null_mut();
     }
     let ctx = &mut *(stream as *mut HcStreamCtx);
-    if ctx.dictionary.is_empty() {
-        ptr::null_mut()
-    } else {
-        let ptr = ctx.dictionary.as_mut_ptr() as *mut c_char;
-        ctx.dictionary.clear();
-        ctx.attached_dictionary = false;
-        ptr
-    }
+    let buffer_start = ctx.prefix_start.wrapping_sub(ctx.ext_len);
+    let level = ctx.compression_level;
+    ctx.reset_fast(level);
+    buffer_start as *mut c_char
 }
 
 /// Deprecated: use `LZ4_initStreamHC()` instead.
 ///
-/// Resets a user-provided HC state buffer; the `inputBuffer` argument is
-/// ignored. Returns 0 on success, non-zero if `state` is NULL.
+/// Initializes a user-provided HC state buffer with its window starting at
+/// `inputBuffer`. Returns 0 on success, non-zero on failure.
 #[no_mangle]
 pub unsafe extern "C" fn LZ4_resetStreamStateHC(
     state: *mut c_void,
-    _inputBuffer: *mut c_char,
+    inputBuffer: *mut c_char,
 ) -> c_int {
-    if state.is_null() {
+    let hc4 = LZ4_initStreamHC(state, LZ4_sizeofStreamStateHC() as size_t);
+    if hc4.is_null() {
         return 1;
     }
-    ptr::write(state as *mut HcStreamCtx, HcStreamCtx::default());
+    (*(hc4 as *mut HcStreamCtx)).init_internal(inputBuffer as usize);
     0
 }
 
@@ -3556,9 +3834,11 @@ pub unsafe extern "C" fn LZ4_setStreamDecode(
     ctx.dictionary.clear();
     if dictSize > 0 {
         let dict = slice::from_raw_parts(dictionary as *const u8, dictSize as usize);
-        let keep = cmp::min(dict.len(), LZ4_DISTANCE_MAX);
+        let keep = cmp::min(dict.len(), LZ4_HISTORY_MAX);
         ctx.dictionary.extend_from_slice(&dict[dict.len() - keep..]);
     }
+    ctx.prefix_len = ctx.dictionary.len();
+    ctx.prefix_end = (dictionary as usize).wrapping_add(dictSize as usize);
     1
 }
 
@@ -3594,19 +3874,34 @@ pub unsafe extern "C" fn LZ4_decompress_safe_continue(
     srcSize: c_int,
     dstCapacity: c_int,
 ) -> c_int {
-    if stream.is_null() || srcSize < 0 || dstCapacity < 0 || src.is_null() || dst.is_null() {
+    if stream.is_null()
+        || srcSize < 0
+        || dstCapacity < 0
+        || src.is_null()
+        || (dst.is_null() && dstCapacity > 0)
+    {
         return -1;
+    }
+    if dstCapacity == 0 {
+        return LZ4_decompress_safe(src, dst, srcSize, 0);
     }
     let ctx = &mut *(stream as *mut DecodeStreamCtx);
     let src = slice::from_raw_parts(src as *const u8, srcSize as usize);
     let dst = slice::from_raw_parts_mut(dst as *mut u8, dstCapacity as usize);
-    match decompress_block_with_dict(src, dst, &ctx.dictionary) {
-        Some(n) => {
-            append_hc_dictionary(&mut ctx.dictionary, &dst[..n]);
-            n as c_int
-        }
-        None => -1,
+    let history = ctx.history_for(dst.as_ptr() as usize);
+    let n = decompress_generic::<false, true>(
+        src.as_ptr(),
+        dst.as_mut_ptr(),
+        src.len(),
+        dst.len(),
+        0,
+        history.as_ptr(),
+        history.len(),
+    );
+    if n > 0 {
+        ctx.record(&dst[..n as usize]);
     }
+    n
 }
 
 /// Clamp the acceleration parameter to upstream's accepted range.
@@ -3665,13 +3960,19 @@ fn compress_block_ext_state(
     dst: &mut [u8],
     acceleration: usize,
 ) -> Option<usize> {
+    if !(state as usize).is_multiple_of(std::mem::align_of::<FastStream>()) {
+        return None;
+    }
+    // A stream created by LZ4_createStream is also a valid external state.
+    // The first field is the hash table. Reset it before changing index widths.
+    unsafe {
+        ptr::write(state.cast::<FastStream>(), FastStream::default());
+    }
     if src.len() < LZ4_64K_LIMIT {
         let table = unsafe { slice::from_raw_parts_mut(state as *mut u16, 1 << LZ4_HASH_BITS_U16) };
-        table.fill(0);
         compress_block_with_table::<true, _>(src, dst, acceleration, table)
     } else {
         let table = unsafe { slice::from_raw_parts_mut(state as *mut u32, 1 << LZ4_HASH_BITS) };
-        table.fill(0);
         compress_block_with_table::<false, _>(src, dst, acceleration, table)
     }
 }
@@ -4001,22 +4302,6 @@ fn emit_truncated_last_literals(
     (anchor + last_run, op)
 }
 
-/// Seed the persistent stream hash table from the loaded/attached dictionary,
-/// mirroring `LZ4_loadDict_internal()` (_ld_fast, lz4.c:1619): positions
-/// `0, 3, 6, …` up to `dictEnd - HASH_UNIT`, storing absolute indices in
-/// `current_offset` space (`currentOffset - dictSize + pos`). Last write wins,
-/// so entries near the end of the dictionary are favoured.
-fn fast_stream_seed_dict(ctx: &mut EncodeStreamCtx) {
-    let dict = &ctx.dictionary;
-    let dict_len = dict.len();
-    let seed_base = ctx.current_offset as usize - dict_len; // index of dict[0]
-    let mut pos = 0usize;
-    while pos + HASH_UNIT <= dict_len {
-        ctx.hash_table[hash_fast(dict, pos, false)] = (pos + seed_base) as u32;
-        pos += 3;
-    }
-}
-
 /// Mirror `LZ4_renormDictT()` (lz4.c:1683): when `currentOffset` would overflow
 /// the 31-bit index space, rescale the hash table and offsets back down by a
 /// `currentOffset - 64 KiB` delta so every stored index stays comparable.
@@ -4046,23 +4331,34 @@ fn compress_fast_continue_block(
     dst: &mut [u8],
     acceleration: usize,
 ) -> Option<usize> {
+    if src.len() > LZ4_MAX_INPUT_SIZE as usize {
+        return None;
+    }
     renorm_fast_stream(ctx, src.len());
-
     let current_offset = ctx.current_offset as usize;
-    let dict_size = ctx.dict_size as usize;
-    let history_len = ctx.dictionary.len();
-    let base = history_len; // physical start of the current block
+    let start = src.as_ptr() as usize;
+    let end = start.wrapping_add(src.len());
+    let dict_end = ctx.dict_ptr.wrapping_add(ctx.dict_size as usize);
+    let prefix = !ctx.attached_dictionary && start == dict_end;
+    let old_len = ctx.dict_size as usize;
+    let mut dict_size = old_len;
+    if !ctx.attached_dictionary {
+        if end > ctx.dict_ptr && end < dict_end {
+            dict_size = dict_end - end;
+        }
+        if !prefix && dict_size < 4 {
+            dict_size = 0;
+        }
+    }
+    let history_len = dict_size;
+    let base = history_len;
 
     // Contiguous `history ++ src` view backs all byte reads, so a match found
     // in the history that runs past its end keeps counting into the current
     // block for free (mirroring upstream's two-step extDict counter, lz4.c:1164).
     let mut full = Vec::with_capacity(history_len + src.len());
-    full.extend_from_slice(&ctx.dictionary);
+    full.extend_from_slice(&ctx.history[old_len - history_len..old_len]);
     full.extend_from_slice(src);
-
-    if ctx.hash_table.is_empty() {
-        ctx.hash_table = vec![0u32; 1 << LZ4_HASH_BITS];
-    }
 
     // Index space, mirroring `LZ4_compress_generic_validated()`. The current
     // block starts at `startIndex == currentOffset`; a physical offset `f` into
@@ -4083,20 +4379,18 @@ fn compress_fast_continue_block(
         current_offset,
         prefix_idx_limit,
         dict_small,
+        prefix,
         acceleration,
-    )?;
-
-    // Update stream state (lz4.c:1776 plus the currentOffset/dictSize bump in
-    // LZ4_compress_generic_validated): the just-compressed block becomes the new
-    // logical dictionary, and the history accumulates (capped at 64 KiB).
-    if ctx.attached_dictionary {
-        ctx.dictionary.clear();
-        ctx.attached_dictionary = false;
-    }
-    append_hc_dictionary(&mut ctx.dictionary, src);
+    );
+    // The parser has already inserted indices into this block, including
+    // when the output was too small. Advance the index space with it.
     ctx.current_offset = (current_offset + src.len()) as u32;
-    ctx.dict_size = src.len() as u32;
-    Some(written)
+    let keep = if prefix { full.len() } else { src.len() }.min(LZ4_HISTORY_MAX);
+    ctx.history[..keep].copy_from_slice(&full[full.len() - keep..]);
+    ctx.dict_ptr = end.wrapping_sub(keep);
+    ctx.dict_size = keep as u32;
+    ctx.attached_dictionary = false;
+    written
 }
 
 /// The `dictDirective == usingExtDict` parser from
@@ -4115,6 +4409,7 @@ fn compress_fast_extdict_loop(
     current_offset: usize,
     prefix_idx_limit: usize,
     dict_small: bool,
+    prefix: bool,
     acceleration: usize,
 ) -> Option<usize> {
     let src_len = full.len() - base;
@@ -4130,8 +4425,7 @@ fn compress_fast_extdict_loop(
     let mflimit_plus_one = base + src_len - MFLIMIT + 1;
     let match_limit = base + src_len - LAST_LITERALS;
 
-    let full_ptr = full.as_ptr();
-    let read32 = |f: usize| -> u32 { unsafe { read_u32_ptr(full_ptr.add(f)) } };
+    let read32 = |f: usize| read_u32(&full[f..]);
 
     let mut op = op;
 
@@ -4165,10 +4459,10 @@ fn compress_fast_extdict_loop(
             // is in the external dictionary, otherwise it is in the prefix.
             if match_index < current_offset {
                 ref_pos = match_index.wrapping_sub(delta);
-                low_limit = 0; // lowLimit == dictionary
+                low_limit = 0; // history starts at the dictionary
             } else {
                 ref_pos = match_index - delta;
-                low_limit = base; // lowLimit == source
+                low_limit = if prefix { 0 } else { base };
             }
             forward_h = hash_fast(full, forward_ip, false);
             table[h] = current as u32;
@@ -4176,7 +4470,7 @@ fn compress_fast_extdict_loop(
             if dict_small && match_index < prefix_idx_limit {
                 continue; // match outside of valid area
             }
-            if match_index + LZ4_DISTANCE_MAX < current {
+            if match_index >= current || match_index + LZ4_DISTANCE_MAX < current {
                 continue; // too far
             }
             if read32(ref_pos) == read32(ip) {
@@ -4227,6 +4521,7 @@ fn compress_fast_extdict_loop(
             }
             table[h] = current as u32;
             if (!dict_small || match_index >= prefix_idx_limit)
+                && match_index < current
                 && match_index + LZ4_DISTANCE_MAX >= current
                 && read32(ref_pos) == read32(ip)
             {
@@ -4281,8 +4576,16 @@ const HC_OFFSET: u32 = (LZ4_DISTANCE_MAX + 1) as u32;
 /// so the array types in `HcTables` can use it directly.
 const HC_CHAIN_SIZE: usize = LZ4_DISTANCE_MAX + 1;
 
+#[derive(Clone, Copy, Default)]
+struct HcPrefix<'a> {
+    len: usize,
+    attached: Option<&'a HcTables<'a>>,
+}
+
 #[derive(Debug)]
-struct HcTables {
+struct HcTables<'a> {
+    attached: Option<&'a HcTables<'a>>,
+    mid: bool,
     /// Head-of-chain per hash: logical positions (`physical + HC_OFFSET`).
     /// Initialized to `0` so an empty bucket yields a `candidate_log < HC_OFFSET`
     /// that fails the `candidate_log >= lowest_log` loop condition without any
@@ -4298,9 +4601,8 @@ struct HcTables {
     /// Same `Box<[_; N]>` trick as `hash` above.
     chain: Box<[u16; HC_CHAIN_SIZE]>,
     next_to_update: usize,
-    /// Offset inside the search buffer where the current prefix begins.
-    /// For no-dict compression this is `0`; when a dictionary is prepended
-    /// before the input, it is `dict.len()`. Equivalent to upstream's
+    /// Offset where the contiguous prefix begins, after any external
+    /// dictionary. Equivalent to upstream's
     /// `prefixPtr` in that `prefixPtr == &full[base]`. Used by the HC
     /// pattern-analysis branch to replicate upstream's `protectDictEnd`
     /// guard so the repeated-pattern fast path is not entered when a
@@ -4308,9 +4610,45 @@ struct HcTables {
     base: usize,
 }
 
-impl HcTables {
-    fn with_base(_src_len: usize, base: usize) -> Self {
+impl<'a> HcTables<'a> {
+    fn dictionary(dict: &[u8], mid: bool) -> Self {
+        let mut table = Self::with_base(dict.len());
+        table.mid = mid;
+        if mid {
+            // The upstream union stores the two MID tables in the two
+            // halves of the HC hash array, with an empty chain table.
+            let mut hashes = Box::new(MidTables::new());
+            fill_lz4mid_dict_table(&mut hashes, dict, dict.len());
+            for (slot, &pos) in table
+                .hash
+                .iter_mut()
+                .zip(hashes.hash4.iter().chain(&hashes.hash8))
+            {
+                if pos != u32::MAX {
+                    *slot = Self::to_log(pos as usize);
+                }
+            }
+        } else {
+            table.insert_until(dict, dict.len());
+        }
+        table
+    }
+
+    fn for_block(full: &[u8], base: usize, prefix: HcPrefix<'a>) -> Self {
+        let start = base.saturating_sub(prefix.len);
+        let mut table = Self::with_base(start);
+        table.attached = prefix.attached;
+        if start > 0 && prefix.attached.is_none() {
+            table.insert_until(full, start.saturating_sub(3));
+        }
+        table.next_to_update = start;
+        table
+    }
+
+    fn with_base(base: usize) -> Self {
         Self {
+            attached: None,
+            mid: false,
             hash: vec![0u32; LZ4HC_HASH_SIZE]
                 .into_boxed_slice()
                 .try_into()
@@ -4374,17 +4712,34 @@ impl HcTables {
     }
 }
 
+#[derive(Debug)]
 struct MidTables {
-    hash4: Vec<usize>,
-    hash8: Vec<usize>,
+    indexed_len: usize,
+    hash4: [u32; LZ4MID_HASH_SIZE],
+    hash8: [u32; LZ4MID_HASH_SIZE],
 }
 
 impl MidTables {
     fn new() -> Self {
         Self {
-            hash4: vec![usize::MAX; LZ4MID_HASH_SIZE],
-            hash8: vec![usize::MAX; LZ4MID_HASH_SIZE],
+            indexed_len: 0,
+            hash4: [u32::MAX; LZ4MID_HASH_SIZE],
+            hash8: [u32::MAX; LZ4MID_HASH_SIZE],
         }
+    }
+
+    // Positions are relative to the concatenated history and current block.
+    // Rebase after discarding old history, including after a dictionary save.
+    fn rebase(&mut self, history: usize, total: usize) {
+        let dropped = self.indexed_len.saturating_sub(history) as u32;
+        if dropped != 0 {
+            for pos in self.hash4.iter_mut().chain(&mut self.hash8) {
+                if *pos != u32::MAX {
+                    *pos = pos.checked_sub(dropped).unwrap_or(u32::MAX);
+                }
+            }
+        }
+        self.indexed_len = total;
     }
 
     fn add4(&mut self, src: &[u8], pos: usize) {
@@ -4393,7 +4748,7 @@ impl MidTables {
 
     fn add4_index(&mut self, src: &[u8], pos: usize, index: usize) {
         if pos + MINMATCH <= src.len() {
-            self.hash4[hash4_mid(src, pos)] = index;
+            self.hash4[hash4_mid(src, pos)] = index as u32;
         }
     }
 
@@ -4403,7 +4758,7 @@ impl MidTables {
 
     fn add8_index(&mut self, src: &[u8], pos: usize, index: usize) {
         if pos + LZ4MID_HASHSIZE <= src.len() {
-            self.hash8[hash8_mid(src, pos)] = index;
+            self.hash8[hash8_mid(src, pos)] = index as u32;
         }
     }
 }
@@ -4439,49 +4794,74 @@ fn fill_lz4mid_dict_table(table: &mut MidTables, full: &[u8], base: usize) {
 
 /// LZ4mid (level 2) compressor without a dictionary. Trampolines into
 /// `compress_block_lz4mid_with_base` with `base == 0`.
-fn compress_block_lz4mid(src: &[u8], dst: &mut [u8]) -> Option<usize> {
-    compress_block_lz4mid_with_base(src, dst, 0)
+fn compress_block_lz4mid(src: &[u8], dst: &mut [u8], fill: bool) -> Option<(usize, usize)> {
+    compress_block_lz4mid_with_base(src, dst, 0, fill)
 }
 
 /// LZ4mid (level 2) block compressor. Mirrors upstream `LZ4MID_compress()`
 /// (lz4hc.c:554+): a two-table (hash4 + hash8) parser that probes the longer
 /// hash first, optionally peeks one position ahead, and adopts the better
 /// match. `base` is the offset inside `full` where the input to be emitted
-/// starts; `full[..base]` is retained dictionary prefix (or empty).
-fn compress_block_lz4mid_with_base(full: &[u8], dst: &mut [u8], base: usize) -> Option<usize> {
+/// starts; `full[..base]` is the external dictionary (upstream `extDict`,
+/// `dictStart..dictStart + (prefixIdx - dictIdx)`), or empty. Matches into the
+/// dictionary are capped at the dictionary end and catch-back never crosses
+/// into it, exactly as upstream treats a separate extDict segment.
+///
+/// `fill` selects upstream's `fillOutput` directive (otherwise
+/// `limitedOutput`). Returns `(written, consumed)` where `consumed` is the
+/// number of input bytes (from `base`) represented in the output.
+fn compress_block_lz4mid_with_base(
+    full: &[u8],
+    dst: &mut [u8],
+    base: usize,
+    fill: bool,
+) -> Option<(usize, usize)> {
     let src_len = full.len().checked_sub(base)?;
-    if src_len == 0 {
-        return emit_last_literals_with_base(full, dst, base, base, 0);
-    }
     if src_len < MFLIMIT + 1 {
-        return emit_last_literals_with_base(full, dst, base, base, 0);
+        return hc_last_literals(full, dst, base, base, 0, fill);
     }
 
     let mut table = MidTables::new();
     if base > 0 {
         fill_lz4mid_dict_table(&mut table, full, base);
     }
+    compress_mid_table(full, dst, base, base, fill, &mut table, None)
+}
+
+fn compress_mid_table(
+    full: &[u8],
+    dst: &mut [u8],
+    base: usize,
+    prefix: usize,
+    fill: bool,
+    table: &mut MidTables,
+    cdict: Option<&HcTables>,
+) -> Option<(usize, usize)> {
+    if full.len() - base < MFLIMIT + 1 {
+        return hc_last_literals(full, dst, base, base, 0, fill);
+    }
     let mut anchor = base;
     let mut ip = base;
     let mut op = 0usize;
     let mflimit = full.len() - MFLIMIT;
     let match_limit = full.len() - LAST_LITERALS;
+    let mut overflow: Option<(usize, usize)> = None;
 
-    while ip <= mflimit {
+    'main: while ip <= mflimit {
         let search_ip = ip;
         let mut match_len = 0usize;
         let mut match_distance = 0usize;
 
         let h8 = hash8_mid(full, ip);
-        let pos8 = table.hash8[h8];
-        table.hash8[h8] = ip;
-        if pos8 != usize::MAX
-            && ip - pos8 <= LZ4_DISTANCE_MAX
-            && unsafe {
-                read_u32_ptr(full.as_ptr().add(pos8)) == read_u32_ptr(full.as_ptr().add(ip))
-            }
-        {
-            match_len = count_match(full, ip, pos8, match_limit);
+        let pos8 = table.hash8[h8] as usize;
+        table.hash8[h8] = ip as u32;
+        if pos8 < ip && ip - pos8 <= LZ4_DISTANCE_MAX {
+            let limit = if pos8 >= prefix {
+                match_limit
+            } else {
+                ip + cmp::min(prefix - pos8, match_limit - ip)
+            };
+            match_len = count_match(full, ip, pos8, limit);
             if match_len >= MINMATCH {
                 match_distance = ip - pos8;
             }
@@ -4489,49 +4869,92 @@ fn compress_block_lz4mid_with_base(full: &[u8], dst: &mut [u8], base: usize) -> 
 
         if match_len < MINMATCH {
             let h4 = hash4_mid(full, ip);
-            let pos4 = table.hash4[h4];
-            table.hash4[h4] = ip;
-            if pos4 != usize::MAX
-                && ip - pos4 <= LZ4_DISTANCE_MAX
-                && unsafe {
-                    read_u32_ptr(full.as_ptr().add(pos4)) == read_u32_ptr(full.as_ptr().add(ip))
-                }
-            {
-                match_len = count_match(full, ip, pos4, match_limit);
-                if match_len >= MINMATCH {
-                    match_distance = ip - pos4;
+            let pos4 = table.hash4[h4] as usize;
+            table.hash4[h4] = ip as u32;
+            match_len = 0;
+            if pos4 < ip && ip - pos4 <= LZ4_DISTANCE_MAX {
+                if pos4 >= prefix {
+                    match_len = count_match(full, ip, pos4, match_limit);
+                    if match_len >= MINMATCH {
+                        match_distance = ip - pos4;
 
-                    let ip1 = ip + 1;
-                    if ip < mflimit {
+                        let ip1 = ip + 1;
                         let h8_next = hash8_mid(full, ip1);
-                        let pos8_next = table.hash8[h8_next];
-                        let dist2 = ip1.saturating_sub(pos8_next);
-                        if pos8_next != usize::MAX
-                            && dist2 <= LZ4_DISTANCE_MAX
-                            && unsafe {
-                                read_u32_ptr(full.as_ptr().add(pos8_next))
-                                    == read_u32_ptr(full.as_ptr().add(ip1))
-                            }
+                        let pos8_next = table.hash8[h8_next] as usize;
+                        if pos8_next < ip1
+                            && ip1 - pos8_next <= LZ4_DISTANCE_MAX
+                            && pos8_next >= prefix
+                            && ip < mflimit
                         {
                             let len2 = count_match(full, ip1, pos8_next, match_limit);
                             if len2 > match_len {
-                                table.hash8[h8_next] = ip1;
+                                table.hash8[h8_next] = ip1 as u32;
                                 ip = ip1;
                                 match_len = len2;
-                                match_distance = dist2;
+                                match_distance = ip1 - pos8_next;
                             }
                         }
+                    }
+                } else {
+                    let limit = ip + cmp::min(prefix - pos4, match_limit - ip);
+                    match_len = count_match(full, ip, pos4, limit);
+                    if match_len >= MINMATCH {
+                        match_distance = ip - pos4;
                     }
                 }
             }
         }
 
+        // LZ4MID_searchHCDict runs only when both local probes missed.
+        // Search at most two HC chain entries, stopping at the dictionary end.
+        if match_len < MINMATCH && ip - prefix < LZ4_DISTANCE_MAX - 8 {
+            if let Some(hc) = cdict {
+                let dropped = hc.base.saturating_sub(prefix);
+                let mut pos = HcTables::to_phys(hc.hash[hash4_hc(full, ip)]);
+                for attempt in 0..2 {
+                    if hc.mid {
+                        let slot = if attempt == 0 {
+                            LZ4MID_HASH_SIZE + hash8_mid(full, ip)
+                        } else {
+                            hash4_mid(full, ip)
+                        };
+                        pos = HcTables::to_phys(hc.hash[slot]);
+                        if pos < dropped
+                            || pos >= hc.base
+                            || ip - (pos - dropped) > LZ4_DISTANCE_MAX
+                        {
+                            continue;
+                        }
+                    }
+                    if pos < dropped || pos >= hc.base {
+                        break;
+                    }
+                    let candidate = pos - dropped;
+                    if ip - candidate > LZ4_DISTANCE_MAX {
+                        break;
+                    }
+                    let limit = match_limit.min(ip + prefix - candidate);
+                    let len = count_match(full, ip, candidate, limit);
+                    if len >= MINMATCH && len > match_len {
+                        match_len = len;
+                        match_distance = ip - candidate;
+                    }
+                    if hc.mid && match_len >= MINMATCH {
+                        break;
+                    }
+                    pos = hc.previous(pos);
+                }
+            }
+        }
         if match_len < MINMATCH {
             ip += 1 + ((ip - anchor) >> 9);
             continue;
         }
 
-        while ip > anchor && ip > match_distance && full[ip - 1] == full[ip - match_distance - 1] {
+        while ip > anchor
+            && ip - prefix > match_distance
+            && full[ip - 1] == full[ip - match_distance - 1]
+        {
             ip -= 1;
             match_len += 1;
         }
@@ -4540,24 +4963,29 @@ fn compress_block_lz4mid_with_base(full: &[u8], dst: &mut [u8], base: usize) -> 
         table.add8_index(full, ip + 2, search_ip + 2);
         table.add4_index(full, ip + 1, search_ip + 1);
 
+        if fill && hc_fill_overflows(op, ip - anchor, match_len, dst.len()) {
+            overflow = Some((match_len, match_distance));
+            break 'main;
+        }
         op = encode_sequence(full, dst, anchor, ip, match_len, match_distance, op)?;
         ip += match_len;
         anchor = ip;
 
-        if ip >= 2 && ip - 2 < full.len().saturating_sub(LZ4MID_HASHSIZE) {
-            if ip >= 5 {
+        if ip - 2 < full.len() - LZ4MID_HASHSIZE {
+            if ip - prefix > 5 {
                 table.add8(full, ip - 5);
             }
-            if ip >= 3 {
-                table.add8(full, ip - 3);
-            }
+            table.add8(full, ip - 3);
             table.add8(full, ip - 2);
             table.add4(full, ip - 2);
             table.add4(full, ip - 1);
         }
     }
 
-    emit_last_literals_with_base(full, dst, base, anchor, op)
+    if let Some((ml, off)) = overflow {
+        hc_fill_last_sequence(full, dst, &mut anchor, &mut ip, &mut op, ml, off)?;
+    }
+    hc_last_literals(full, dst, base, anchor, op, fill)
 }
 
 /// HC block compressor entry point without a dictionary. Mirrors upstream
@@ -4571,17 +4999,42 @@ fn compress_block_hc(
     compression_level: c_int,
     favor_dec_speed: bool,
 ) -> Option<usize> {
-    if src.is_empty() || src.len() < MFLIMIT + 1 {
-        return emit_last_literals(src, dst, 0, 0);
+    compress_block_hc_generic(src, dst, compression_level, favor_dec_speed, false).map(|(w, _)| w)
+}
+
+/// Shared body of `compress_block_hc` / `compress_hc_dest_size`. `fill`
+/// selects upstream's `fillOutput` directive (`limitedOutput` otherwise).
+/// Returns `(written, consumed)`.
+fn compress_block_hc_generic(
+    src: &[u8],
+    dst: &mut [u8],
+    compression_level: c_int,
+    favor_dec_speed: bool,
+    fill: bool,
+) -> Option<(usize, usize)> {
+    if dst.is_empty() {
+        return None;
+    }
+    if src.is_empty() {
+        dst[0] = 0;
+        return Some((1, 0));
     }
     let level = normalize_hc_level(compression_level);
     if level <= 2 {
-        return compress_block_lz4mid(src, dst);
+        return compress_block_lz4mid(src, dst, fill);
     }
     if level >= 10 {
-        return compress_block_hc_optimal(src, dst, 0, level, favor_dec_speed);
+        return compress_block_hc_optimal(
+            src,
+            dst,
+            0,
+            HcPrefix::default(),
+            level,
+            favor_dec_speed,
+            fill,
+        );
     }
-    compress_block_hc_hashchain(src, dst, 0, level)
+    compress_block_hc_hashchain(src, dst, 0, HcPrefix::default(), level, fill)
 }
 
 /// Upstream `LZ4HC_compress_hashChain()` port, shared between no-dict and
@@ -4592,16 +5045,18 @@ fn compress_block_hc_hashchain(
     full: &[u8],
     dst: &mut [u8],
     base: usize,
+    prefix: HcPrefix<'_>,
     level: c_int,
-) -> Option<usize> {
+    fill: bool,
+) -> Option<(usize, usize)> {
     match level {
-        3 => compress_block_hc_hashchain_impl::<4, false>(full, dst, base),
-        4 => compress_block_hc_hashchain_impl::<8, false>(full, dst, base),
-        5 => compress_block_hc_hashchain_impl::<16, false>(full, dst, base),
-        6 => compress_block_hc_hashchain_impl::<32, false>(full, dst, base),
-        7 => compress_block_hc_hashchain_impl::<64, false>(full, dst, base),
-        8 => compress_block_hc_hashchain_impl::<128, false>(full, dst, base),
-        _ => compress_block_hc_hashchain_impl::<256, true>(full, dst, base),
+        3 => compress_block_hc_hashchain_impl::<4, false>(full, dst, base, prefix, fill),
+        4 => compress_block_hc_hashchain_impl::<8, false>(full, dst, base, prefix, fill),
+        5 => compress_block_hc_hashchain_impl::<16, false>(full, dst, base, prefix, fill),
+        6 => compress_block_hc_hashchain_impl::<32, false>(full, dst, base, prefix, fill),
+        7 => compress_block_hc_hashchain_impl::<64, false>(full, dst, base, prefix, fill),
+        8 => compress_block_hc_hashchain_impl::<128, false>(full, dst, base, prefix, fill),
+        _ => compress_block_hc_hashchain_impl::<256, true>(full, dst, base, prefix, fill),
     }
 }
 
@@ -4609,11 +5064,13 @@ fn compress_block_hc_hashchain_impl<const ATTEMPTS: usize, const PATTERN_ANALYSI
     full: &[u8],
     dst: &mut [u8],
     base: usize,
-) -> Option<usize> {
-    let mut table = HcTables::with_base(full.len(), base);
-    if base > 0 {
-        table.insert_until(full, base);
+    prefix: HcPrefix<'_>,
+    fill: bool,
+) -> Option<(usize, usize)> {
+    if full.len() - base < MFLIMIT + 1 {
+        return hc_last_literals(full, dst, base, base, 0, fill);
     }
+    let mut table = HcTables::for_block(full, base, prefix);
 
     let mut anchor = base;
     let mut op = 0usize;
@@ -4625,8 +5082,9 @@ fn compress_block_hc_hashchain_impl<const ATTEMPTS: usize, const PATTERN_ANALYSI
         off: 0,
     };
     let mut ip = base;
+    let mut overflow: Option<(usize, usize)> = None;
 
-    while ip <= mflimit {
+    'main: while ip <= mflimit {
         let mut m1 = find_hc_match::<PATTERN_ANALYSIS>(full, &mut table, ip, match_limit, ATTEMPTS);
         if m1.len < MINMATCH {
             ip += 1;
@@ -4656,9 +5114,7 @@ fn compress_block_hc_hashchain_impl<const ATTEMPTS: usize, const PATTERN_ANALYSI
             }
 
             if m2.len <= m1.len {
-                op = encode_sequence(full, dst, anchor, ip, m1.len, m1.off, op)?;
-                ip += m1.len;
-                anchor = ip;
+                hc_encode!(full, dst, fill, anchor, ip, m1.len, m1.off, op, overflow, 'main);
                 break 'search2;
             }
 
@@ -4710,14 +5166,10 @@ fn compress_block_hc_hashchain_impl<const ATTEMPTS: usize, const PATTERN_ANALYSI
                     if start2 < ip + m1.len {
                         m1.len = start2 - ip;
                     }
-                    op = encode_sequence(full, dst, anchor, ip, m1.len, m1.off, op)?;
-                    ip += m1.len;
-                    anchor = ip;
+                    hc_encode!(full, dst, fill, anchor, ip, m1.len, m1.off, op, overflow, 'main);
 
                     ip = start2;
-                    op = encode_sequence(full, dst, anchor, ip, m2.len, m2.off, op)?;
-                    ip += m2.len;
-                    anchor = ip;
+                    hc_encode!(full, dst, fill, anchor, ip, m2.len, m2.off, op, overflow, 'main);
                     break 'search2;
                 }
 
@@ -4733,9 +5185,7 @@ fn compress_block_hc_hashchain_impl<const ATTEMPTS: usize, const PATTERN_ANALYSI
                                 m2 = m3;
                             }
                         }
-                        op = encode_sequence(full, dst, anchor, ip, m1.len, m1.off, op)?;
-                        ip += m1.len;
-                        anchor = ip;
+                        hc_encode!(full, dst, fill, anchor, ip, m1.len, m1.off, op, overflow, 'main);
 
                         ip = start3;
                         m1 = m3;
@@ -4768,9 +5218,7 @@ fn compress_block_hc_hashchain_impl<const ATTEMPTS: usize, const PATTERN_ANALYSI
                     }
                 }
 
-                op = encode_sequence(full, dst, anchor, ip, m1.len, m1.off, op)?;
-                ip += m1.len;
-                anchor = ip;
+                hc_encode!(full, dst, fill, anchor, ip, m1.len, m1.off, op, overflow, 'main);
 
                 ip = start2;
                 m1 = m2;
@@ -4781,7 +5229,10 @@ fn compress_block_hc_hashchain_impl<const ATTEMPTS: usize, const PATTERN_ANALYSI
         }
     }
 
-    emit_last_literals_with_base(full, dst, base, anchor, op)
+    if let Some((ml, off)) = overflow {
+        hc_fill_last_sequence(full, dst, &mut anchor, &mut ip, &mut op, ml, off)?;
+    }
+    hc_last_literals(full, dst, base, anchor, op, fill)
 }
 
 /// HC block compressor with a preceding dictionary. Concatenates the
@@ -4789,20 +5240,24 @@ fn compress_block_hc_hashchain_impl<const ATTEMPTS: usize, const PATTERN_ANALYSI
 /// dispatches to the matching HC strategy (LZ4mid / hash-chain / optimal),
 /// mirroring upstream `LZ4HC_compress_generic_internal()` with
 /// `dictDirective == usingDictCtx`/`usingExtDict`.
-fn compress_block_hc_with_dict(
+/// `prefix.len` counts contiguous bytes at the end of the dictionary.
+/// `fill` selects upstream's fillOutput directive. Returns (written, consumed).
+fn compress_block_hc_with_dict_generic(
+    prefix: HcPrefix<'_>,
     src: &[u8],
     dst: &mut [u8],
     dict: &[u8],
     compression_level: c_int,
     favor_dec_speed: bool,
-) -> Option<usize> {
-    if src.is_empty() {
-        return emit_last_literals(src, dst, 0, 0);
-    }
+    fill: bool,
+) -> Option<(usize, usize)> {
     let dict_keep = cmp::min(dict.len(), LZ4_DISTANCE_MAX);
     let dict = &dict[dict.len() - dict_keep..];
     if dict.is_empty() || src.len() < MFLIMIT + 1 {
-        return compress_block_hc(src, dst, compression_level, favor_dec_speed);
+        return compress_block_hc_generic(src, dst, compression_level, favor_dec_speed, fill);
+    }
+    if dst.is_empty() {
+        return None;
     }
 
     let mut full = Vec::with_capacity(dict.len() + src.len());
@@ -4811,12 +5266,12 @@ fn compress_block_hc_with_dict(
     let base = dict.len();
     let level = normalize_hc_level(compression_level);
     if level <= 2 {
-        return compress_block_lz4mid_with_base(&full, dst, base);
+        return compress_block_lz4mid_with_base(&full, dst, base, fill);
     }
     if level >= 10 {
-        return compress_block_hc_optimal(&full, dst, base, level, favor_dec_speed);
+        return compress_block_hc_optimal(&full, dst, base, prefix, level, favor_dec_speed, fill);
     }
-    compress_block_hc_hashchain(&full, dst, base, level)
+    compress_block_hc_hashchain(&full, dst, base, prefix, level, fill)
 }
 
 /// HC optimal parser (levels 10-12). Mirrors upstream `LZ4HC_compress_optimal`
@@ -4831,19 +5286,29 @@ fn compress_block_hc_optimal(
     full: &[u8],
     dst: &mut [u8],
     base: usize,
+    prefix: HcPrefix<'_>,
     compression_level: c_int,
     favor_dec_speed: bool,
-) -> Option<usize> {
+    fill: bool,
+) -> Option<(usize, usize)> {
     match (normalize_hc_level(compression_level), favor_dec_speed) {
-        (10, false) => compress_block_hc_optimal_impl::<96, 64, false, false>(full, dst, base),
-        (10, true) => compress_block_hc_optimal_impl::<96, 64, false, true>(full, dst, base),
-        (11, false) => compress_block_hc_optimal_impl::<512, 128, false, false>(full, dst, base),
-        (11, true) => compress_block_hc_optimal_impl::<512, 128, false, true>(full, dst, base),
+        (10, false) => {
+            compress_block_hc_optimal_impl::<96, 64, false, false>(full, dst, base, prefix, fill)
+        }
+        (10, true) => {
+            compress_block_hc_optimal_impl::<96, 64, false, true>(full, dst, base, prefix, fill)
+        }
+        (11, false) => {
+            compress_block_hc_optimal_impl::<512, 128, false, false>(full, dst, base, prefix, fill)
+        }
+        (11, true) => {
+            compress_block_hc_optimal_impl::<512, 128, false, true>(full, dst, base, prefix, fill)
+        }
         (_, false) => compress_block_hc_optimal_impl::<16_384, { LZ4_OPT_NUM - 1 }, true, false>(
-            full, dst, base,
+            full, dst, base, prefix, fill,
         ),
         (_, true) => compress_block_hc_optimal_impl::<16_384, { LZ4_OPT_NUM - 1 }, true, true>(
-            full, dst, base,
+            full, dst, base, prefix, fill,
         ),
     }
 }
@@ -4857,19 +5322,15 @@ fn compress_block_hc_optimal_impl<
     full: &[u8],
     dst: &mut [u8],
     base: usize,
-) -> Option<usize> {
+    prefix: HcPrefix<'_>,
+    fill: bool,
+) -> Option<(usize, usize)> {
     let src_len = full.len().checked_sub(base)?;
-    if src_len == 0 {
-        return emit_last_literals_with_base(full, dst, base, base, 0);
-    }
     if src_len < MFLIMIT + 1 {
-        return emit_last_literals_with_base(full, dst, base, base, 0);
+        return hc_last_literals(full, dst, base, base, 0, fill);
     }
 
-    let mut table = HcTables::with_base(full.len(), base);
-    if base > 0 {
-        table.insert_until(full, base);
-    }
+    let mut table = HcTables::for_block(full, base, prefix);
 
     // Allocate on the heap (Box<[_; N]>) instead of `Vec` so the
     // compiler knows the length is fixed at `LZ4_OPT_NUM + 3` and can
@@ -4901,8 +5362,9 @@ fn compress_block_hc_optimal_impl<
     // entries it might read. On the first iteration we conservatively clear
     // the full table so pre-loop sentinel values are correct everywhere.
     let mut prev_max_touched: usize = LZ4_OPT_NUM + 2;
+    let mut overflow: Option<(usize, usize)> = None;
 
-    while ip <= mflimit {
+    'main: while ip <= mflimit {
         let llen = ip - anchor;
         let first_match = find_hc_longer_match::<FAVOR_DEC_SPEED>(
             full,
@@ -4918,9 +5380,18 @@ fn compress_block_hc_optimal_impl<
         }
 
         if first_match.len > SUFFICIENT_LEN {
-            op = encode_sequence(full, dst, anchor, ip, first_match.len, first_match.off, op)?;
-            ip += first_match.len;
-            anchor = ip;
+            hc_encode!(
+                full,
+                dst,
+                fill,
+                anchor,
+                ip,
+                first_match.len,
+                first_match.off,
+                op,
+                overflow,
+                'main
+            );
             continue;
         }
 
@@ -4949,7 +5420,10 @@ fn compress_block_hc_optimal_impl<
             };
         }
 
-        let first_len = first_match.len.min(LZ4_OPT_NUM - 4);
+        // Upstream only asserts `matchML < LZ4_OPT_NUM` here (guaranteed by
+        // `first_match.len <= SUFFICIENT_LEN <= LZ4_OPT_NUM - 1`); `opt` has
+        // `LZ4_OPT_NUM + 3` entries so `first_len + 3` stays in bounds.
+        let first_len = first_match.len;
         for mlen in MINMATCH..=first_len {
             opt[mlen] = HcOptimal {
                 price: hc_sequence_price(llen, mlen),
@@ -5164,9 +5638,7 @@ fn compress_block_hc_optimal_impl<
                 continue;
             }
             rpos += ml;
-            op = encode_sequence(full, dst, anchor, ip, ml, offset, op)?;
-            ip += ml;
-            anchor = ip;
+            hc_encode!(full, dst, fill, anchor, ip, ml, offset, op, overflow, 'main);
         }
         // Track how much of opt[] we wrote to so the next iteration's
         // partial fill knows what to reset. The largest-index write is
@@ -5174,32 +5646,81 @@ fn compress_block_hc_optimal_impl<
         prev_max_touched = last_match_pos + 3;
     }
 
-    emit_last_literals_with_base(full, dst, base, anchor, op)
+    if let Some((ml, off)) = overflow {
+        hc_fill_last_sequence(full, dst, &mut anchor, &mut ip, &mut op, ml, off)?;
+    }
+    hc_last_literals(full, dst, base, anchor, op, fill)
 }
 
 /// Compress a single frame-format block under the given preferences. Selects
 /// HC (with or without dictionary) when `prefs.compression_level` is at least
 /// the frame HC minimum, and the fast LZ4 block compressor otherwise. Used by
 /// the frame-format encoder.
-fn compress_frame_block(
-    src: &[u8],
-    dst: &mut [u8],
-    prefs: &FramePrefs,
-    dict: &[u8],
-) -> Option<usize> {
-    if prefs.compression_level >= LZ4HC_CLEVEL_MIN && !dict.is_empty() {
-        compress_block_hc_with_dict(
+fn compress_frame_block(inner: &mut CompressionCtx, src: &[u8], dst: &mut [u8]) -> Option<usize> {
+    let prefs = inner.prefs;
+    // Independent blocks reset before compression. Only a CDict is reattached.
+    let dict = if prefs.block_independent && inner.external_dictionary {
+        &[][..]
+    } else {
+        &inner.dictionary
+    };
+    if prefs.compression_level == 2 && (!prefs.block_independent || inner.hc_cdict.is_some()) {
+        if prefs.block_independent {
+            inner.mid = None;
+        }
+        let table = inner.mid.get_or_insert_with(|| {
+            let mut table = MidTables::new();
+            if inner.hc_cdict.is_none() {
+                fill_lz4mid_dict_table(&mut table, dict, dict.len());
+            }
+            Box::new(table)
+        });
+        let full = [dict, src].concat();
+        let prefix = dict.len().saturating_sub(inner.prefix_len);
+        table.rebase(dict.len(), full.len());
+        let result = compress_mid_table(
+            &full,
+            dst,
+            dict.len(),
+            prefix,
+            false,
+            table,
+            inner.hc_cdict.as_ref(),
+        );
+        return result.map(|(n, _)| n);
+    }
+    if prefs.compression_level >= LZ4HC_CLEVEL_MIN {
+        let import = inner.prefix_len == 0 && src.len() > 4096;
+        if import && !prefs.block_independent {
+            inner.hc_cdict = None;
+        }
+        return compress_block_hc_with_dict_generic(
+            HcPrefix {
+                len: inner.prefix_len,
+                attached: if import {
+                    None
+                } else {
+                    inner.hc_cdict.as_ref()
+                },
+            },
             src,
             dst,
             dict,
             prefs.compression_level,
             prefs.favor_dec_speed,
+            false,
         )
-    } else if prefs.compression_level >= LZ4HC_CLEVEL_MIN {
-        compress_block_hc(src, dst, prefs.compression_level, prefs.favor_dec_speed)
-    } else {
-        compress_block(src, dst, 1)
+        .map(|(n, _)| n);
     }
+    let acceleration = normalize_acceleration(1i32.saturating_sub(prefs.compression_level));
+    if prefs.block_independent && dict.is_empty() {
+        return compress_block(src, dst, acceleration);
+    }
+    let stream = inner.fast.get_or_insert_with(Box::default);
+    if !dict.is_empty() && (prefs.block_independent || stream.current_offset == 0) {
+        stream.load_dict(dict, !inner.external_dictionary);
+    }
+    compress_fast_continue_block(stream, src, dst, acceleration)
 }
 
 /// Clamp an HC compression level to `[1, LZ4HC_CLEVEL_MAX]`; non-positive
@@ -5237,100 +5758,6 @@ fn hc_sequence_price(lit_len: usize, match_len: usize) -> u32 {
         price += 1 + ((match_len - (15 + MINMATCH)) / 255) as u32;
     }
     price
-}
-
-/// HC `fillOutput`-style compressor: returns the largest `(consumed, written)`
-/// pair such that the HC encoder fits inside `dst`. Unlike the fast block path
-/// (`compress_dest_size`), upstream HC does not have a single-pass fillOutput
-/// implementation, so we binary-search over prefixes of `src` and keep the
-/// best fit. Used by `LZ4F_compressFrame` / streaming HC when only a bounded
-/// output buffer is available.
-fn compress_hc_dest_size(
-    src: &[u8],
-    dst: &mut [u8],
-    compression_level: c_int,
-    favor_dec_speed: bool,
-) -> Option<(usize, usize)> {
-    if src.is_empty() {
-        let written = compress_block_hc(src, dst, compression_level, favor_dec_speed)?;
-        return Some((0, written));
-    }
-
-    let mut low = 0usize;
-    let mut high = src.len();
-    let mut best: Option<(usize, usize, Vec<u8>)> = None;
-    while low <= high {
-        let mid = low + (high - low) / 2;
-        let mut candidate = vec![0u8; dst.len()];
-        match compress_block_hc(
-            &src[..mid],
-            &mut candidate,
-            compression_level,
-            favor_dec_speed,
-        ) {
-            Some(written) if written <= dst.len() => {
-                best = Some((mid, written, candidate));
-                low = mid + 1;
-            }
-            _ => {
-                if mid == 0 {
-                    break;
-                }
-                high = mid - 1;
-            }
-        }
-    }
-
-    let (consumed, written, candidate) = best?;
-    dst[..written].copy_from_slice(&candidate[..written]);
-    Some((consumed, written))
-}
-
-/// HC `fillOutput`-style compressor with a preceding dictionary. Same prefix
-/// binary search as `compress_hc_dest_size`, but each candidate call routes
-/// through `compress_block_hc_with_dict` so the dictionary is in scope.
-fn compress_hc_dest_size_with_dict(
-    src: &[u8],
-    dst: &mut [u8],
-    dict: &[u8],
-    compression_level: c_int,
-    favor_dec_speed: bool,
-) -> Option<(usize, usize)> {
-    if src.is_empty() {
-        let written =
-            compress_block_hc_with_dict(src, dst, dict, compression_level, favor_dec_speed)?;
-        return Some((0, written));
-    }
-
-    let mut low = 0usize;
-    let mut high = src.len();
-    let mut best: Option<(usize, usize, Vec<u8>)> = None;
-    while low <= high {
-        let mid = low + (high - low) / 2;
-        let mut candidate = vec![0u8; dst.len()];
-        match compress_block_hc_with_dict(
-            &src[..mid],
-            &mut candidate,
-            dict,
-            compression_level,
-            favor_dec_speed,
-        ) {
-            Some(written) if written <= dst.len() => {
-                best = Some((mid, written, candidate));
-                low = mid + 1;
-            }
-            _ => {
-                if mid == 0 {
-                    break;
-                }
-                high = mid - 1;
-            }
-        }
-    }
-
-    let (consumed, written, candidate) = best?;
-    dst[..written].copy_from_slice(&candidate[..written]);
-    Some((consumed, written))
 }
 
 /// Append freshly-compressed input to the HC streaming dictionary, dropping
@@ -5489,7 +5916,12 @@ fn find_hc_wider_match<
             if passes_filter && read_u32_ptr(unsafe { src_ptr.add(candidate) }) == pattern {
                 let forward =
                     MINMATCH + count_match(src, ip + MINMATCH, candidate + MINMATCH, match_limit);
-                let back = count_back(src, ip, candidate, low_limit);
+                let back_limit = if candidate >= prefix_base {
+                    low_limit.max(ip.saturating_sub(candidate - prefix_base))
+                } else {
+                    low_limit
+                };
+                let back = count_back(src, ip, candidate, back_limit);
                 let len = forward + back;
                 match_len = len;
                 if len > best.len {
@@ -5592,7 +6024,7 @@ fn find_hc_wider_match<
                     && ip - next_candidate <= LZ4_DISTANCE_MAX
                 {
                     let max_len = cmp::min(current_segment_len, src_pattern_len);
-                    if max_len > best.len && !(FAVOR_DEC_SPEED && ip - next_candidate < 8) {
+                    if max_len > best.len {
                         best = HcMatch {
                             start: ip,
                             len: max_len,
@@ -5625,6 +6057,32 @@ fn find_hc_wider_match<
         candidate_log = candidate_log.wrapping_sub(dist_next_match);
     }
 
+    // A separate dictionary uses only the attempts left after searching
+    // the local chain. Its matches stop at the dictionary boundary.
+    if let Some(dict) = table.attached {
+        let dropped = dict.base.saturating_sub(prefix_base);
+        let mut pos = HcTables::to_phys(dict.hash[hash4_hc(src, ip)]);
+        while attempts > 0 && pos >= dropped && pos < dict.base {
+            let candidate = pos - dropped;
+            if ip - candidate > LZ4_DISTANCE_MAX {
+                break;
+            }
+            let limit = match_limit.min(ip + prefix_base - candidate);
+            let forward = count_match(src, ip, candidate, limit);
+            if forward >= MINMATCH {
+                let back = count_back(src, ip, candidate, low_limit);
+                if forward + back > best.len {
+                    best = HcMatch {
+                        start: ip - back,
+                        len: forward + back,
+                        off: ip - candidate,
+                    };
+                }
+            }
+            pos = dict.previous(pos);
+            attempts -= 1;
+        }
+    }
     best
 }
 
@@ -5776,6 +6234,126 @@ fn encode_sequence(
     emit_len(dst, op, ml_code, 15)
 }
 
+/// Emit one HC sequence, mirroring the call sites of upstream
+/// `LZ4HC_encodeSequence()`. In `fillOutput` mode (`$fill`) upstream's output
+/// checks (with `oend` lowered by `LASTLITERALS`) are applied first; on
+/// failure the pending `(matchLength, offset)` is stored in `$overflow` and
+/// control breaks out of `$label` to the `_dest_overflow` handling. In
+/// `limitedOutput` mode an overflow aborts the compression (`None`).
+macro_rules! hc_encode {
+    ($full:expr, $dst:expr, $fill:expr, $anchor:ident, $ip:ident, $ml:expr, $off:expr, $op:ident, $overflow:ident, $label:lifetime) => {{
+        let ml = $ml;
+        let off = $off;
+        if $fill && hc_fill_overflows($op, $ip - $anchor, ml, $dst.len()) {
+            $overflow = Some((ml, off));
+            break $label;
+        }
+        $op = encode_sequence($full, $dst, $anchor, $ip, ml, off, $op)?;
+        $ip += ml;
+        $anchor = $ip;
+    }};
+}
+use hc_encode;
+
+/// Upstream `LZ4HC_encodeSequence()` output-limit checks under `fillOutput`
+/// (where `oend = dst + capacity - LASTLITERALS`). Returns `true` when the
+/// sequence must be handled by `_dest_overflow`.
+#[inline(always)]
+fn hc_fill_overflows(op: usize, lit_len: usize, match_len: usize, capacity: usize) -> bool {
+    // `op` below is upstream's `op` after the token byte has been reserved.
+    let op = op + 1;
+    if op + lit_len / 255 + lit_len + (2 + 1 + LAST_LITERALS) + LAST_LITERALS > capacity {
+        return true;
+    }
+    let ll_ext = if lit_len >= 15 {
+        1 + (lit_len - 15) / 255
+    } else {
+        0
+    };
+    let op = op + ll_ext + lit_len + 2;
+    op + (match_len - MINMATCH) / 255 + (1 + LAST_LITERALS) + LAST_LITERALS > capacity
+}
+
+/// `_dest_overflow` handling shared by upstream `LZ4MID_compress`,
+/// `LZ4HC_compress_hashChain` and `LZ4HC_compress_optimal` under
+/// `fillOutput`: if the pending literals still fit, encode a last sequence
+/// with a match length truncated to the remaining room (when that leaves a
+/// valid block end), then fall through to the last literals.
+fn hc_fill_last_sequence(
+    full: &[u8],
+    dst: &mut [u8],
+    anchor: &mut usize,
+    ip: &mut usize,
+    op: &mut usize,
+    mut match_len: usize,
+    offset: usize,
+) -> Option<()> {
+    let capacity = dst.len() as isize;
+    let oend = capacity - LAST_LITERALS as isize;
+    let ll = *ip - *anchor;
+    let ll_addbytes = (ll + 240) / 255;
+    let ll_total_cost = (1 + ll_addbytes + ll) as isize;
+    let max_lit_pos = oend - 3;
+    let o = *op as isize;
+    if o + ll_total_cost <= max_lit_pos {
+        let bytes_left_for_ml = (max_lit_pos - (o + ll_total_cost)) as usize;
+        let max_ml_size = MINMATCH + (15 - 1) + bytes_left_for_ml * 255;
+        if match_len > max_ml_size {
+            match_len = max_ml_size;
+        }
+        if capacity - (o + ll_total_cost + 2) - 1 + match_len as isize >= MFLIMIT as isize {
+            *op = encode_sequence(full, dst, *anchor, *ip, match_len, offset, *op)?;
+            *ip += match_len;
+            *anchor = *ip;
+        }
+    }
+    Some(())
+}
+
+/// Upstream HC `_last_literals` block (`LZ4MID_compress`,
+/// `LZ4HC_compress_hashChain`, `LZ4HC_compress_optimal`). Under
+/// `limitedOutput` (`fill == false`) a run that does not fit fails; under
+/// `fillOutput` the run is shortened to fill `dst`. Returns
+/// `(written, consumed)` with `consumed` relative to `base`.
+fn hc_last_literals(
+    full: &[u8],
+    dst: &mut [u8],
+    base: usize,
+    anchor: usize,
+    mut op: usize,
+    fill: bool,
+) -> Option<(usize, usize)> {
+    let mut last_run = full.len() - anchor;
+    let ll_add = (last_run + 255 - 15) / 255;
+    let total = 1 + ll_add + last_run;
+    if op + total > dst.len() {
+        if !fill {
+            return None;
+        }
+        last_run = dst.len().checked_sub(op + 1)?;
+        let ll_add = (last_run + 256 - 15) / 256;
+        last_run -= ll_add;
+    }
+    if last_run >= 15 {
+        let mut acc = last_run - 15;
+        dst[op] = 15 << 4;
+        op += 1;
+        while acc >= 255 {
+            dst[op] = 255;
+            op += 1;
+            acc -= 255;
+        }
+        dst[op] = acc as u8;
+        op += 1;
+    } else {
+        dst[op] = (last_run as u8) << 4;
+        op += 1;
+    }
+    dst[op..op + last_run].copy_from_slice(&full[anchor..anchor + last_run]);
+    op += last_run;
+    Some((op, anchor + last_run - base))
+}
+
 /// Emit the trailing literals run (token + variable-length literal-length
 /// extension + payload) that terminates an LZ4 block. Mirrors upstream's
 /// `_last_literals` exit block (lz4.c:1298+) under the `notLimited` directive.
@@ -5857,11 +6435,19 @@ fn emit_len(dst: &mut [u8], mut op: usize, len: usize, base: usize) -> Option<us
 // requires this much headroom in both directions so it can wild-copy 32 bytes
 // past the current cursor without checking on every token.
 const FASTLOOP_SAFE_DISTANCE: usize = 64;
+const DEC_ML_BITS: usize = 4;
+const DEC_ML_MASK: usize = (1 << DEC_ML_BITS) - 1;
+const DEC_RUN_MASK: usize = (1 << (8 - DEC_ML_BITS)) - 1;
+const WILDCOPYLENGTH: usize = 8;
+const MATCH_SAFEGUARD_DISTANCE: usize = 2 * WILDCOPYLENGTH - MINMATCH;
+// Mirrors upstream `inc32table` / `dec64table` (lz4.c:475-476).
+const INC32TABLE: [usize; 8] = [0, 1, 2, 1, 0, 4, 4, 4];
+const DEC64TABLE: [isize; 8] = [0, 0, 0, -1, -4, 1, 2, 3];
 
 /// Wild copy 32 bytes at a time, advancing past `dst_end`. Caller must ensure
 /// the destination buffer has at least 32 bytes of room past `dst_end`, that
 /// `src_ptr..` has at least `dst_end - dst_ptr` bytes, and that source and
-/// destination either don't overlap or have an offset of at least 32.
+/// destination either don't overlap or have an offset of at least 16.
 ///
 /// Mirrors upstream `LZ4_wildCopy32` (lz4.c:518).
 #[inline(always)]
@@ -5877,489 +6463,741 @@ unsafe fn wild_copy_32(mut dst_ptr: *mut u8, mut src_ptr: *const u8, dst_end: *m
     }
 }
 
-/// Variable-length read for the fast loop, only ever called with `base == 15`.
-/// Same semantics as `read_len(src, ip, 15)` but lifted up here so the fast
-/// loop can inline aggressively.
+/// Wild copy 8 bytes at a time; may write up to 7 bytes past `dst_end`.
+/// Source and destination must be at least 8 bytes apart.
+///
+/// Mirrors upstream `LZ4_wildCopy8` (lz4.c:456).
 #[inline(always)]
-fn read_len_fast(src: &[u8], ip: &mut usize) -> Option<usize> {
-    let mut total: usize = 15;
+unsafe fn wild_copy_8(mut dst_ptr: *mut u8, mut src_ptr: *const u8, dst_end: *mut u8) {
     loop {
-        if *ip >= src.len() {
+        ptr::copy_nonoverlapping(src_ptr, dst_ptr, 8);
+        dst_ptr = dst_ptr.add(8);
+        src_ptr = src_ptr.add(8);
+        if dst_ptr >= dst_end {
+            break;
+        }
+    }
+}
+
+/// Overlapping match copy for `offset < 8` (and `8..16`), writing whole
+/// 8-byte stripes up to (and possibly past) `dst_end`.
+///
+/// Mirrors upstream `LZ4_memcpy_using_offset_base` (lz4.c:492).
+#[inline(always)]
+unsafe fn memcpy_using_offset_base(
+    mut dst_ptr: *mut u8,
+    mut src_ptr: *const u8,
+    dst_end: *mut u8,
+    offset: usize,
+) {
+    if offset < 8 {
+        ptr::write_unaligned(dst_ptr as *mut u32, 0);
+        *dst_ptr = *src_ptr;
+        *dst_ptr.add(1) = *src_ptr.add(1);
+        *dst_ptr.add(2) = *src_ptr.add(2);
+        *dst_ptr.add(3) = *src_ptr.add(3);
+        src_ptr = src_ptr.add(INC32TABLE[offset]);
+        ptr::copy_nonoverlapping(src_ptr, dst_ptr.add(4), 4);
+        src_ptr = src_ptr.offset(-DEC64TABLE[offset]);
+        dst_ptr = dst_ptr.add(8);
+    } else {
+        ptr::copy_nonoverlapping(src_ptr, dst_ptr, 8);
+        dst_ptr = dst_ptr.add(8);
+        src_ptr = src_ptr.add(8);
+    }
+    wild_copy_8(dst_ptr, src_ptr, dst_end);
+}
+
+/// Match copy for `offset < 16` in the fast decode loop.
+///
+/// Mirrors upstream `LZ4_memcpy_using_offset` (lz4.c:531).
+#[inline(always)]
+unsafe fn memcpy_using_offset(
+    mut dst_ptr: *mut u8,
+    src_ptr: *const u8,
+    dst_end: *mut u8,
+    offset: usize,
+) {
+    let v: [u8; 8] = match offset {
+        1 => [*src_ptr; 8],
+        2 => {
+            let a = *src_ptr;
+            let b = *src_ptr.add(1);
+            [a, b, a, b, a, b, a, b]
+        }
+        4 => {
+            let mut v = [0u8; 8];
+            ptr::copy_nonoverlapping(src_ptr, v.as_mut_ptr(), 4);
+            ptr::copy_nonoverlapping(src_ptr, v.as_mut_ptr().add(4), 4);
+            v
+        }
+        _ => {
+            memcpy_using_offset_base(dst_ptr, src_ptr, dst_end, offset);
+            return;
+        }
+    };
+    ptr::copy_nonoverlapping(v.as_ptr(), dst_ptr, 8);
+    dst_ptr = dst_ptr.add(8);
+    while dst_ptr < dst_end {
+        ptr::copy_nonoverlapping(v.as_ptr(), dst_ptr, 8);
+        dst_ptr = dst_ptr.add(8);
+    }
+}
+
+#[inline(always)]
+unsafe fn read_le16_dec(p: *const u8) -> usize {
+    u16::from_le_bytes([*p, *p.add(1)]) as usize
+}
+
+/// Read the variable-length literal or match length extension. `ilimit` is
+/// the input position after which, if the length is not decoded, the input is
+/// necessarily corrupted (may be negative for tiny inputs).
+///
+/// Mirrors upstream `read_variable_length` (lz4.c:1975).
+#[inline(always)]
+unsafe fn read_variable_length(
+    src: *const u8,
+    ip: &mut usize,
+    ilimit: isize,
+    initial_check: bool,
+) -> Option<usize> {
+    if initial_check && (*ip as isize) >= ilimit {
+        return None;
+    }
+    let mut s = *src.add(*ip) as usize;
+    *ip += 1;
+    let mut length = s;
+    if (*ip as isize) > ilimit {
+        return None;
+    }
+    if usize::BITS < 64 && length > usize::MAX / 2 {
+        return None;
+    }
+    if s != 255 {
+        return Some(length);
+    }
+    loop {
+        s = *src.add(*ip) as usize;
+        *ip += 1;
+        length += s;
+        if (*ip as isize) > ilimit {
             return None;
         }
-        let b = src[*ip] as usize;
-        *ip += 1;
-        total = total.checked_add(b)?;
-        if b != 255 {
-            return Some(total);
+        if usize::BITS < 64 && length > usize::MAX / 2 {
+            return None;
         }
+        if s != 255 {
+            break;
+        }
+    }
+    Some(length)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SafeEntry {
+    /// Start of a new sequence (`while(1)` head of the safe loop).
+    Top,
+    /// `safe_literal_copy:` label.
+    LiteralCopy,
+    /// `_copy_match:` label (match length not yet extended).
+    DecodeMatch,
+    /// `safe_match_copy:` label (final match length known).
+    MatchCopy,
+}
+
+/// Match copy whose source starts inside the external dictionary.
+/// `back` is `lowPrefix - match` (> 0). Returns the new `op`.
+///
+/// Mirrors the `usingExtDict` branch of upstream `LZ4_decompress_generic`.
+#[inline(always)]
+unsafe fn copy_ext_dict_match(
+    dst: *mut u8,
+    mut op: usize,
+    prefix_size: usize,
+    dict_start: *const u8,
+    dict_size: usize,
+    back: usize,
+    length: usize,
+) -> usize {
+    let dict_end = dict_start.add(dict_size);
+    if length <= back {
+        ptr::copy(dict_end.sub(back), dst.add(op), length);
+        op + length
+    } else {
+        let copy_size = back;
+        let rest_size = length - copy_size;
+        ptr::copy(dict_end.sub(copy_size), dst.add(op), copy_size);
+        op += copy_size;
+        let low_prefix = dst.sub(prefix_size) as *const u8;
+        if rest_size > op + prefix_size {
+            let mut o = dst.add(op);
+            let end = o.add(rest_size);
+            let mut from = low_prefix;
+            while o < end {
+                *o = *from;
+                o = o.add(1);
+                from = from.add(1);
+            }
+        } else {
+            ptr::copy_nonoverlapping(low_prefix, dst.add(op), rest_size);
+        }
+        op + rest_size
+    }
+}
+
+/// Core block decoder, a translation of upstream `LZ4_decompress_generic`
+/// (lz4.c:2019) with `LZ4_FAST_DEC_LOOP` enabled (the x86-64 default).
+///
+/// - `PARTIAL` mirrors `partialDecoding == partial_decode`.
+/// - `EXT_DICT` mirrors `dict == usingExtDict`.
+/// - `prefix_size` is `dst - lowPrefix`: the number of already-decoded bytes
+///   immediately preceding `dst` that matches may reference (64 KiB for
+///   `withPrefix64k`).
+///
+/// Returns the number of decoded bytes, or `-(consumed input) - 1` on error,
+/// exactly like upstream. All memory accesses are derived from the `src`,
+/// `dst` and `dict_start` raw pointers.
+///
+/// # Safety
+/// `src[..src_size]` must be readable, `dst[..output_size]` writable,
+/// `dst - prefix_size .. dst` readable, and `dict_start[..dict_size]`
+/// readable when `EXT_DICT`.
+#[inline(always)]
+unsafe fn decompress_generic<const PARTIAL: bool, const EXT_DICT: bool>(
+    src: *const u8,
+    dst: *mut u8,
+    src_size: usize,
+    output_size: usize,
+    prefix_size: usize,
+    dict_start: *const u8,
+    dict_size: usize,
+) -> c_int {
+    let iend = src_size;
+    let oend = output_size;
+    let mut ip = 0usize;
+    let mut op = 0usize;
+    // Offsets beyond `op + low_limit` point outside every buffer
+    // (`match + dictSize < lowPrefix`).
+    let low_limit = prefix_size + dict_size;
+
+    macro_rules! output_error {
+        () => {
+            return (-(ip as isize) - 1) as c_int
+        };
+    }
+    macro_rules! try_len {
+        ($e:expr) => {
+            match $e {
+                Some(v) => v,
+                None => output_error!(),
+            }
+        };
+    }
+
+    // Special cases.
+    if output_size == 0 {
+        if PARTIAL {
+            return 0;
+        }
+        return if src_size == 1 && *src == 0 { 0 } else { -1 };
+    }
+    if src_size == 0 {
+        return -1;
+    }
+
+    let mut token: usize = 0;
+    let mut length: usize = 0;
+    let mut offset: usize = 0;
+    let mut entry = SafeEntry::Top;
+
+    if oend >= FASTLOOP_SAFE_DISTANCE {
+        // Fast loop: decode sequences as long as output < oend - FASTLOOP_SAFE_DISTANCE.
+        loop {
+            token = *src.add(ip) as usize;
+            ip += 1;
+            length = token >> DEC_ML_BITS;
+
+            if length == DEC_RUN_MASK {
+                let addl = try_len!(read_variable_length(
+                    src,
+                    &mut ip,
+                    iend as isize - DEC_RUN_MASK as isize,
+                    true
+                ));
+                length = try_len!(length.checked_add(addl));
+                if op.saturating_add(length).saturating_add(32) > oend
+                    || ip.saturating_add(length).saturating_add(32) > iend
+                {
+                    entry = SafeEntry::LiteralCopy;
+                    break;
+                }
+                wild_copy_32(dst.add(op), src.add(ip), dst.add(op + length));
+                ip += length;
+                op += length;
+            } else if ip + 17 <= iend {
+                ptr::copy_nonoverlapping(src.add(ip), dst.add(op), 16);
+                ip += length;
+                op += length;
+            } else {
+                entry = SafeEntry::LiteralCopy;
+                break;
+            }
+
+            offset = read_le16_dec(src.add(ip));
+            ip += 2;
+
+            length = token & DEC_ML_MASK;
+            if length == DEC_ML_MASK {
+                let addl = try_len!(read_variable_length(
+                    src,
+                    &mut ip,
+                    iend as isize - LAST_LITERALS as isize + 1,
+                    false
+                ));
+                length = try_len!(length.checked_add(addl + MINMATCH));
+                if op.saturating_add(length) >= oend - FASTLOOP_SAFE_DISTANCE {
+                    entry = SafeEntry::MatchCopy;
+                    break;
+                }
+            } else {
+                length += MINMATCH;
+                if op + length >= oend - FASTLOOP_SAFE_DISTANCE {
+                    entry = SafeEntry::MatchCopy;
+                    break;
+                }
+                // Fastpath: skip wildcopy for short, non-overlapping matches.
+                if offset >= 8 && offset <= op + prefix_size {
+                    let m = dst.add(op).sub(offset) as *const u8;
+                    let o = dst.add(op);
+                    ptr::copy_nonoverlapping(m, o, 8);
+                    ptr::copy_nonoverlapping(m.add(8), o.add(8), 8);
+                    ptr::copy_nonoverlapping(m.add(16), o.add(16), 2);
+                    op += length;
+                    continue;
+                }
+            }
+
+            if offset > op + low_limit {
+                output_error!();
+            }
+            if EXT_DICT && offset > op + prefix_size {
+                if op + length > oend - LAST_LITERALS {
+                    if PARTIAL {
+                        length = cmp::min(length, oend - op);
+                    } else {
+                        output_error!();
+                    }
+                }
+                op = copy_ext_dict_match(
+                    dst,
+                    op,
+                    prefix_size,
+                    dict_start,
+                    dict_size,
+                    offset - op - prefix_size,
+                    length,
+                );
+                continue;
+            }
+
+            // Copy match within block.
+            let cpy = op + length;
+            let m = dst.add(op).sub(offset) as *const u8;
+            if offset < 16 {
+                memcpy_using_offset(dst.add(op), m, dst.add(cpy), offset);
+            } else {
+                wild_copy_32(dst.add(op), m, dst.add(cpy));
+            }
+            op = cpy;
+        }
+    }
+
+    // Safe loop: decode remaining sequences.
+    loop {
+        if entry == SafeEntry::Top {
+            token = *src.add(ip) as usize;
+            ip += 1;
+            length = token >> DEC_ML_BITS;
+
+            if length != DEC_RUN_MASK && ip + 16 < iend && op + 32 <= oend {
+                // Two-stage shortcut: copy 16 literal bytes, then possibly 18 match bytes.
+                ptr::copy_nonoverlapping(src.add(ip), dst.add(op), 16);
+                op += length;
+                ip += length;
+
+                length = token & DEC_ML_MASK;
+                offset = read_le16_dec(src.add(ip));
+                ip += 2;
+
+                if length != DEC_ML_MASK && offset >= 8 && offset <= op + prefix_size {
+                    let m = dst.add(op).sub(offset) as *const u8;
+                    let o = dst.add(op);
+                    ptr::copy_nonoverlapping(m, o, 8);
+                    ptr::copy_nonoverlapping(m.add(8), o.add(8), 8);
+                    ptr::copy_nonoverlapping(m.add(16), o.add(16), 2);
+                    op += length + MINMATCH;
+                    continue;
+                }
+                entry = SafeEntry::DecodeMatch;
+            } else {
+                if length == DEC_RUN_MASK {
+                    let addl = try_len!(read_variable_length(
+                        src,
+                        &mut ip,
+                        iend as isize - DEC_RUN_MASK as isize,
+                        true
+                    ));
+                    length = try_len!(length.checked_add(addl));
+                }
+                entry = SafeEntry::LiteralCopy;
+            }
+        }
+
+        if entry == SafeEntry::LiteralCopy {
+            let mut cpy = op.saturating_add(length);
+            if cpy.saturating_add(MFLIMIT) > oend
+                || ip
+                    .saturating_add(length)
+                    .saturating_add(2 + 1 + LAST_LITERALS)
+                    > iend
+            {
+                if PARTIAL {
+                    if ip.saturating_add(length) > iend {
+                        length = iend - ip;
+                        cpy = op + length;
+                    }
+                    if cpy > oend {
+                        cpy = oend;
+                        length = oend - op;
+                    }
+                } else if ip.saturating_add(length) != iend || cpy > oend {
+                    output_error!();
+                }
+                ptr::copy(src.add(ip), dst.add(op), length);
+                ip += length;
+                op += length;
+                if !PARTIAL || cpy == oend || ip + 2 >= iend {
+                    break;
+                }
+            } else {
+                wild_copy_8(dst.add(op), src.add(ip), dst.add(cpy));
+                ip += length;
+                op = cpy;
+            }
+
+            offset = read_le16_dec(src.add(ip));
+            ip += 2;
+            length = token & DEC_ML_MASK;
+            entry = SafeEntry::DecodeMatch;
+        }
+
+        if entry == SafeEntry::DecodeMatch {
+            if length == DEC_ML_MASK {
+                let addl = try_len!(read_variable_length(
+                    src,
+                    &mut ip,
+                    iend as isize - LAST_LITERALS as isize + 1,
+                    false
+                ));
+                length = try_len!(length.checked_add(addl));
+            }
+            length += MINMATCH;
+        }
+        entry = SafeEntry::Top;
+
+        // safe_match_copy:
+        if offset > op.saturating_add(low_limit) {
+            output_error!();
+        }
+        if EXT_DICT && offset > op + prefix_size {
+            if op.saturating_add(length).saturating_add(LAST_LITERALS) > oend {
+                if PARTIAL {
+                    length = cmp::min(length, oend - op);
+                } else {
+                    output_error!();
+                }
+            }
+            op = copy_ext_dict_match(
+                dst,
+                op,
+                prefix_size,
+                dict_start,
+                dict_size,
+                offset - op - prefix_size,
+                length,
+            );
+            continue;
+        }
+
+        // Copy match within block.
+        let cpy = op.saturating_add(length);
+        let mut m = dst.add(op).sub(offset) as *const u8;
+
+        if PARTIAL && cpy.saturating_add(MATCH_SAFEGUARD_DISTANCE) > oend {
+            let mlen = cmp::min(length, oend - op);
+            let copy_end = op + mlen;
+            if mlen > offset {
+                let mut o = dst.add(op);
+                let end = dst.add(copy_end);
+                while o < end {
+                    *o = *m;
+                    o = o.add(1);
+                    m = m.add(1);
+                }
+            } else {
+                ptr::copy_nonoverlapping(m, dst.add(op), mlen);
+            }
+            op = copy_end;
+            if op == oend {
+                break;
+            }
+            continue;
+        }
+
+        let mut o = dst.add(op);
+        if offset < 8 {
+            ptr::write_unaligned(o as *mut u32, 0);
+            *o = *m;
+            *o.add(1) = *m.add(1);
+            *o.add(2) = *m.add(2);
+            *o.add(3) = *m.add(3);
+            m = m.add(INC32TABLE[offset]);
+            ptr::copy_nonoverlapping(m, o.add(4), 4);
+            m = m.offset(-DEC64TABLE[offset]);
+        } else {
+            ptr::copy_nonoverlapping(m, o, 8);
+            m = m.add(8);
+        }
+        o = o.add(8);
+
+        if cpy.saturating_add(MATCH_SAFEGUARD_DISTANCE) > oend {
+            if cpy.saturating_add(LAST_LITERALS) > oend {
+                // Last LASTLITERALS bytes must be literals (uncompressed).
+                output_error!();
+            }
+            let o_copy_limit = dst.add(oend - (WILDCOPYLENGTH - 1));
+            if o < o_copy_limit {
+                wild_copy_8(o, m, o_copy_limit);
+                m = m.add(o_copy_limit.offset_from(o) as usize);
+                o = o_copy_limit;
+            }
+            let cpy_ptr = dst.add(cpy);
+            while o < cpy_ptr {
+                *o = *m;
+                o = o.add(1);
+                m = m.add(1);
+            }
+        } else {
+            ptr::copy_nonoverlapping(m, o, 8);
+            if length > 16 {
+                wild_copy_8(o.add(8), m.add(8), dst.add(cpy));
+            }
+        }
+        op = cpy;
+    }
+
+    op as c_int
+}
+
+/// Read a long length extension without any input bound.
+///
+/// Mirrors upstream `read_long_length_no_check` (lz4.c:1848).
+#[inline(always)]
+unsafe fn read_long_length_no_check(src: *const u8, ip: &mut usize) -> usize {
+    let mut l = 0usize;
+    loop {
+        let b = *src.add(*ip) as usize;
+        *ip += 1;
+        l = l.wrapping_add(b);
+        if b != 255 {
+            break;
+        }
+    }
+    l
+}
+
+/// Core decoder for the deprecated `LZ4_decompress_fast*()` entry points.
+/// Presumes well-formed input of unknown size; decodes exactly
+/// `decompressed_size` bytes. Returns the number of input bytes read, or -1.
+///
+/// Mirrors upstream `LZ4_decompress_unsafe_generic` (lz4.c:1866).
+///
+/// # Safety
+/// Input must be readable as far as the stream says; `dst[..decompressed_size]`
+/// writable; `dst - prefix_size .. dst` and `dict_start[..dict_size]` readable.
+unsafe fn decompress_unsafe_generic(
+    istart: *const u8,
+    ostart: *mut u8,
+    decompressed_size: usize,
+    prefix_size: usize,
+    dict_start: *const u8,
+    dict_size: usize,
+) -> c_int {
+    let mut ip = 0usize;
+    let mut op = 0usize;
+    let oend = decompressed_size;
+
+    loop {
+        let token = *istart.add(ip) as usize;
+        ip += 1;
+
+        // Literals.
+        let mut ll = token >> DEC_ML_BITS;
+        if ll == 15 {
+            ll = ll.wrapping_add(read_long_length_no_check(istart, &mut ip));
+        }
+        if oend - op < ll {
+            return -1;
+        }
+        ptr::copy(istart.add(ip), ostart.add(op), ll);
+        op += ll;
+        ip += ll;
+        if oend - op < MFLIMIT {
+            if op == oend {
+                break;
+            }
+            return -1;
+        }
+
+        // Match.
+        let mut ml = token & 15;
+        let offset = read_le16_dec(istart.add(ip));
+        ip += 2;
+        if ml == 15 {
+            ml = ml.wrapping_add(read_long_length_no_check(istart, &mut ip));
+        }
+        ml = ml.wrapping_add(MINMATCH);
+        if oend - op < ml {
+            return -1;
+        }
+
+        let prefix_dist = op + prefix_size;
+        if offset > prefix_dist + dict_size {
+            return -1;
+        }
+        let match_ptr: *const u8 = if offset > prefix_dist {
+            let dict_end = dict_start.add(dict_size);
+            let extml = offset - prefix_dist;
+            let ext_match = dict_end.sub(extml);
+            if extml > ml {
+                ptr::copy(ext_match, ostart.add(op), ml);
+                op += ml;
+                ml = 0;
+            } else {
+                ptr::copy(ext_match, ostart.add(op), extml);
+                op += extml;
+                ml -= extml;
+            }
+            ostart.sub(prefix_size)
+        } else {
+            ostart.add(op).sub(offset)
+        };
+        // Slow variant, supporting overlap copy.
+        let o = ostart.add(op);
+        for u in 0..ml {
+            *o.add(u) = *match_ptr.add(u);
+        }
+        op += ml;
+        if oend - op < LAST_LITERALS {
+            return -1;
+        }
+    }
+    ip as c_int
+}
+
+#[inline(always)]
+fn dec_result(r: c_int) -> Option<usize> {
+    if r < 0 {
+        None
+    } else {
+        Some(r as usize)
     }
 }
 
 /// Decompress a single LZ4 block (no dictionary). Returns the number of bytes
 /// written, or `None` on malformed input.
 ///
-/// Mirrors the fast-path of upstream `LZ4_decompress_generic` (lz4.c:2071+,
-/// the `LZ4_FAST_DEC_LOOP` variant) — wild-copies 32 bytes at a time as long
-/// as both input and output have enough headroom, falling through to the
-/// safe tail loop (`decompress_block_safe`) when room runs out.
+/// Mirrors upstream `LZ4_decompress_safe` (lz4.c:2447).
 #[inline]
 fn decompress_block(src: &[u8], dst: &mut [u8]) -> Option<usize> {
-    let oend = dst.len();
-    let iend = src.len();
-
-    // Tiny outputs skip the fast loop and go straight to the safe loop.
-    if oend < FASTLOOP_SAFE_DISTANCE {
-        return decompress_block_safe(src, dst, 0, 0);
-    }
-
-    let dst_ptr = dst.as_mut_ptr();
-    let src_ptr = src.as_ptr();
-    let mut ip = 0usize;
-    let mut op = 0usize;
-
-    // Fast loop: while we have ≥ 64 bytes of output headroom and ≥ 17 bytes of
-    // input headroom, we can wild-copy 32 bytes ahead without per-token checks.
-    // Mirrors upstream `LZ4_FAST_DEC_LOOP` (lz4.c:2071+).
-    while op + FASTLOOP_SAFE_DISTANCE <= oend && ip + 17 <= iend {
-        let token = unsafe { *src_ptr.add(ip) } as usize;
-        ip += 1;
-        let lit_len_token = token >> 4;
-
-        // ----- Literals -----
-        let lit_len = if lit_len_token < 15 {
-            // Short literal: blind 16-byte copy. The 17-byte input headroom
-            // and 64-byte output headroom guarantee in-bounds. Up to 14 junk
-            // bytes past the literal end get overwritten by subsequent
-            // literal/match writes.
-            unsafe {
-                ptr::copy_nonoverlapping(src_ptr.add(ip), dst_ptr.add(op), 16);
-            }
-            lit_len_token
-        } else {
-            // Long literal: decode extension, then either wild-copy (if there
-            // is room for a 32-byte overshoot) or do a bounded copy. Either
-            // way we then continue inline with this same token's match part.
-            let lit_len = read_len_fast(src, &mut ip)?;
-            if ip + lit_len + 32 <= iend && op + lit_len + 32 <= oend {
-                unsafe {
-                    wild_copy_32(dst_ptr.add(op), src_ptr.add(ip), dst_ptr.add(op + lit_len));
-                }
-            } else {
-                if ip + lit_len > iend || op + lit_len > oend {
-                    return None;
-                }
-                unsafe {
-                    ptr::copy_nonoverlapping(src_ptr.add(ip), dst_ptr.add(op), lit_len);
-                }
-            }
-            lit_len
-        };
-        ip += lit_len;
-        op += lit_len;
-
-        // End-of-block: the last sequence in a block is literals only.
-        if ip == iend {
-            return Some(op);
-        }
-
-        // ----- Offset -----
-        if ip + 2 > iend {
-            return None;
-        }
-        let offset =
-            unsafe { (*src_ptr.add(ip) as usize) | ((*src_ptr.add(ip + 1) as usize) << 8) };
-        ip += 2;
-        if offset == 0 || offset > op {
-            return None;
-        }
-
-        // ----- Match length -----
-        let match_len = if (token & 0x0F) == 15 {
-            read_len_fast(src, &mut ip)? + MINMATCH
-        } else {
-            (token & 0x0F) + MINMATCH
-        };
-        if ip == iend {
-            return None;
-        }
-
-        // ----- Match copy -----
-        if op + match_len + 32 > oend {
-            // Match lands in the tail — use the bounded helper. After this
-            // we may or may not still be in fast-loop range; the loop
-            // condition decides on the next iteration.
-            copy_match_no_dict(dst, &mut op, offset, match_len)?;
-            continue;
-        }
-
-        unsafe {
-            let match_src = dst_ptr.add(op - offset);
-            if offset >= 16 {
-                // Non-overlapping (or far-enough): wild-copy 32-at-a-time.
-                wild_copy_32(dst_ptr.add(op), match_src, dst_ptr.add(op + match_len));
-                op += match_len;
-            } else if offset >= 8 && match_len <= 18 {
-                // Common short match: 8 + 8 + 2 = 18 unconditional bytes.
-                // Mirrors upstream's fastpath at lz4.c:2150-2152.
-                ptr::copy_nonoverlapping(match_src, dst_ptr.add(op), 8);
-                ptr::copy_nonoverlapping(match_src.add(8), dst_ptr.add(op + 8), 8);
-                ptr::copy_nonoverlapping(match_src.add(16), dst_ptr.add(op + 16), 2);
-                op += match_len;
-            } else {
-                // Overlapping or short-with-small-offset match — drop to the
-                // tested doubling-copy helper.
-                copy_match_no_dict(dst, &mut op, offset, match_len)?;
-            }
-        }
-    }
-
-    decompress_block_safe(src, dst, ip, op)
-}
-
-/// Safe (bounds-checking) tail of single-block decompression. Called either
-/// directly for tiny outputs or as the fallback when `decompress_block` runs
-/// out of fast-loop headroom. `ip`/`op` are the input/output positions where
-/// the fast loop left off.
-///
-/// Mirrors the safe-tail of upstream `LZ4_decompress_generic` (lz4.c).
-#[inline]
-fn decompress_block_safe(
-    src: &[u8],
-    dst: &mut [u8],
-    mut ip: usize,
-    mut op: usize,
-) -> Option<usize> {
-    while ip < src.len() {
-        let token = src[ip];
-        ip += 1;
-
-        let lit_len = read_len(src, &mut ip, (token >> 4) as usize)?;
-        if ip + lit_len > src.len() || op + lit_len > dst.len() {
-            return None;
-        }
-        unsafe {
-            ptr::copy_nonoverlapping(src.as_ptr().add(ip), dst.as_mut_ptr().add(op), lit_len);
-        }
-        ip += lit_len;
-        op += lit_len;
-        if ip == src.len() {
-            return Some(op);
-        }
-        if ip + 2 > src.len() {
-            return None;
-        }
-        let offset = read_u16(&src[ip..]) as usize;
-        ip += 2;
-        if offset == 0 || offset > op {
-            return None;
-        }
-        let match_len = read_len(src, &mut ip, (token & 0x0f) as usize)? + MINMATCH;
-        if ip == src.len() {
-            return None;
-        }
-        if op + match_len > dst.len() {
-            return None;
-        }
-        copy_match_no_dict(dst, &mut op, offset, match_len)?;
-    }
-    Some(op)
+    dec_result(unsafe {
+        decompress_generic::<false, false>(
+            src.as_ptr(),
+            dst.as_mut_ptr(),
+            src.len(),
+            dst.len(),
+            0,
+            ptr::null(),
+            0,
+        )
+    })
 }
 
 /// Decompress a single LZ4 block whose match offsets may reach back into an
 /// external `dict` buffer (linked blocks / external dictionary mode).
 ///
-/// Mirrors upstream `LZ4_decompress_generic` (lz4.c) with `dict == usingExtDict`.
+/// Mirrors upstream `LZ4_decompress_safe_forceExtDict` (lz4.c:2519).
 #[inline]
 fn decompress_block_with_dict(src: &[u8], dst: &mut [u8], dict: &[u8]) -> Option<usize> {
-    let mut ip = 0usize;
-    let mut op = 0usize;
-    while ip < src.len() {
-        let token = src[ip];
-        ip += 1;
-
-        let lit_len = read_len(src, &mut ip, (token >> 4) as usize)?;
-        if ip + lit_len > src.len() || op + lit_len > dst.len() {
-            return None;
-        }
-        dst[op..op + lit_len].copy_from_slice(&src[ip..ip + lit_len]);
-        ip += lit_len;
-        op += lit_len;
-        if ip == src.len() {
-            return Some(op);
-        }
-        if ip + 2 > src.len() {
-            return None;
-        }
-        let offset = read_u16(&src[ip..]) as usize;
-        ip += 2;
-        if offset == 0 || offset > op + dict.len() {
-            return None;
-        }
-        let match_len = read_len(src, &mut ip, (token & 0x0f) as usize)? + MINMATCH;
-        if ip == src.len() {
-            return None;
-        }
-        if op + match_len > dst.len() {
-            return None;
-        }
-        copy_match(dst, dict, &mut op, offset, match_len)?;
+    if dict.is_empty() {
+        return decompress_block(src, dst);
     }
-    Some(op)
+    dec_result(unsafe {
+        decompress_generic::<false, true>(
+            src.as_ptr(),
+            dst.as_mut_ptr(),
+            src.len(),
+            dst.len(),
+            0,
+            dict.as_ptr(),
+            dict.len(),
+        )
+    })
 }
 
-/// Partial-decompression entry point: stop after producing exactly `target`
-/// bytes of output (or earlier if the block ends).
+/// Partial-decompression entry point: stop after producing `target` bytes of
+/// output (or earlier if the block ends).
 ///
-/// Mirrors upstream `LZ4_decompress_safe_partial` (lz4.c) with no dictionary.
+/// Mirrors upstream `LZ4_decompress_safe_partial` (lz4.c:2455).
+#[cfg(test)]
 fn decompress_block_partial(src: &[u8], dst: &mut [u8], target: usize) -> Option<usize> {
     decompress_block_partial_with_dict(src, dst, target, &[])
 }
 
-/// Partial-decompression with external dictionary support. Stops once `target`
-/// output bytes have been written; mid-sequence literals/matches are truncated
-/// rather than failing.
+/// Partial-decompression with external dictionary support.
 ///
-/// Mirrors upstream `LZ4_decompress_safe_partial_usingDict` (lz4.c).
+/// Mirrors upstream `LZ4_decompress_safe_partial_forceExtDict` (lz4.c:2530).
+#[cfg(test)]
 fn decompress_block_partial_with_dict(
     src: &[u8],
     dst: &mut [u8],
     target: usize,
     dict: &[u8],
 ) -> Option<usize> {
-    if target == 0 {
-        return Some(0);
-    }
-    let target = cmp::min(target, dst.len());
-
-    let mut ip = 0usize;
-    let mut op = 0usize;
-    while ip < src.len() && op < target {
-        let token = src[ip];
-        ip += 1;
-
-        let lit_len = read_len(src, &mut ip, (token >> 4) as usize)?;
-        let lit_copy = cmp::min(lit_len, target - op);
-        if ip + lit_copy > src.len() {
-            return None;
+    let out = cmp::min(target, dst.len());
+    dec_result(unsafe {
+        if dict.is_empty() {
+            decompress_generic::<true, false>(
+                src.as_ptr(),
+                dst.as_mut_ptr(),
+                src.len(),
+                out,
+                0,
+                ptr::null(),
+                0,
+            )
+        } else {
+            decompress_generic::<true, true>(
+                src.as_ptr(),
+                dst.as_mut_ptr(),
+                src.len(),
+                out,
+                0,
+                dict.as_ptr(),
+                dict.len(),
+            )
         }
-        dst[op..op + lit_copy].copy_from_slice(&src[ip..ip + lit_copy]);
-        op += lit_copy;
-        if op == target {
-            return Some(op);
-        }
-        if ip + lit_len > src.len() {
-            return None;
-        }
-        ip += lit_len;
-        if ip == src.len() {
-            return Some(op);
-        }
-        if ip + 2 > src.len() {
-            return None;
-        }
-        let offset = read_u16(&src[ip..]) as usize;
-        ip += 2;
-        if offset == 0 || offset > op + dict.len() {
-            return None;
-        }
-        let match_len = read_len(src, &mut ip, (token & 0x0f) as usize)? + MINMATCH;
-        let match_copy = cmp::min(match_len, target - op);
-        copy_match(dst, dict, &mut op, offset, match_copy)?;
-    }
-    Some(op)
-}
-
-/// Decompress until exactly `dst.len()` output bytes have been produced (i.e.
-/// the caller knows the exact uncompressed size up front), reading from an
-/// unbounded `*const u8` input. Returns the number of input bytes consumed.
-///
-/// Mirrors upstream `LZ4_decompress_fast` / `LZ4_decompress_fast_usingDict`
-/// (lz4.c): the "exact output size" entry points that have no input length
-/// limit and rely on the output size as the loop terminator.
-fn decompress_block_exact_ptr(src: *const u8, dst: &mut [u8], dict: &[u8]) -> Option<usize> {
-    let mut ip = 0usize;
-    let mut op = 0usize;
-    while op < dst.len() {
-        let token = unsafe { *src.add(ip) };
-        ip += 1;
-
-        let lit_len = read_len_ptr(src, &mut ip, (token >> 4) as usize)?;
-        if op + lit_len > dst.len() {
-            return None;
-        }
-        unsafe {
-            ptr::copy_nonoverlapping(src.add(ip), dst.as_mut_ptr().add(op), lit_len);
-        }
-        ip += lit_len;
-        op += lit_len;
-        if op == dst.len() {
-            return Some(ip);
-        }
-
-        let offset = read_u16_ptr(unsafe { src.add(ip) }) as usize;
-        ip += 2;
-        if offset == 0 || offset > op + dict.len() {
-            return None;
-        }
-        let match_len = read_len_ptr(src, &mut ip, (token & 0x0f) as usize)? + MINMATCH;
-        if op + match_len > dst.len() {
-            return None;
-        }
-        copy_match(dst, dict, &mut op, offset, match_len)?;
-    }
-    Some(ip)
-}
-
-/// Variable-length integer reader for the unbounded-input decode path: no
-/// length check on `src` because the caller guarantees enough room.
-///
-/// Mirrors upstream `read_variable_length` (lz4.c:1975) without the
-/// `ilimit` check, as used by `LZ4_decompress_fast`.
-fn read_len_ptr(src: *const u8, ip: &mut usize, mut len: usize) -> Option<usize> {
-    if len == 15 {
-        loop {
-            let b = unsafe { *src.add(*ip) } as usize;
-            *ip += 1;
-            len = len.checked_add(b)?;
-            if b != 255 {
-                break;
-            }
-        }
-    }
-    Some(len)
-}
-
-/// Copy a back-reference of `len` bytes ending at `*op` from `offset` bytes
-/// behind, possibly reaching back into the external `dict`. Handles the
-/// overlapping match case (offset < len) by doubling the copied prefix until
-/// `len` bytes are written.
-///
-/// Mirrors upstream's match-copy path in `LZ4_decompress_generic` (lz4.c)
-/// when `usingExtDict` is set.
-#[inline]
-fn copy_match(
-    dst: &mut [u8],
-    dict: &[u8],
-    op: &mut usize,
-    offset: usize,
-    mut len: usize,
-) -> Option<()> {
-    if offset == 0 {
-        return None;
-    }
-    if offset > *op {
-        let dict_offset = offset - *op;
-        if dict_offset > dict.len() {
-            return None;
-        }
-        let dict_pos = dict.len() - dict_offset;
-        let dict_len = cmp::min(len, dict.len() - dict_pos);
-        if *op + dict_len > dst.len() {
-            return None;
-        }
-        unsafe {
-            ptr::copy_nonoverlapping(
-                dict.as_ptr().add(dict_pos),
-                dst.as_mut_ptr().add(*op),
-                dict_len,
-            );
-        }
-        *op += dict_len;
-        len -= dict_len;
-    }
-
-    if len == 0 {
-        return Some(());
-    }
-    if offset > *op {
-        return None;
-    }
-    if *op + len > dst.len() {
-        return None;
-    }
-
-    let first = cmp::min(offset, len);
-    let src = *op - offset;
-    if src + first > *op {
-        return None;
-    }
-    unsafe {
-        ptr::copy_nonoverlapping(dst.as_ptr().add(src), dst.as_mut_ptr().add(*op), first);
-    }
-    *op += first;
-    len -= first;
-
-    let mut copied = first;
-    while len > 0 {
-        let chunk = cmp::min(copied, len);
-        let src = *op - copied;
-        unsafe {
-            ptr::copy_nonoverlapping(dst.as_ptr().add(src), dst.as_mut_ptr().add(*op), chunk);
-        }
-        *op += chunk;
-        len -= chunk;
-        copied += chunk;
-    }
-    Some(())
-}
-
-/// Copy a back-reference within `dst` (no external dictionary). Handles the
-/// overlapping match case by doubling the copied prefix until `len` bytes
-/// are written.
-///
-/// Mirrors the in-block match-copy path of upstream `LZ4_decompress_generic`
-/// (lz4.c) when `dict == noDict`.
-#[inline]
-fn copy_match_no_dict(dst: &mut [u8], op: &mut usize, offset: usize, mut len: usize) -> Option<()> {
-    if offset == 0 || offset > *op || *op + len > dst.len() {
-        return None;
-    }
-
-    let first = cmp::min(offset, len);
-    let src = *op - offset;
-    unsafe {
-        ptr::copy_nonoverlapping(dst.as_ptr().add(src), dst.as_mut_ptr().add(*op), first);
-    }
-    *op += first;
-    len -= first;
-
-    let mut copied = first;
-    while len > 0 {
-        let chunk = cmp::min(copied, len);
-        let src = *op - copied;
-        unsafe {
-            ptr::copy_nonoverlapping(dst.as_ptr().add(src), dst.as_mut_ptr().add(*op), chunk);
-        }
-        *op += chunk;
-        len -= chunk;
-        copied += chunk;
-    }
-    Some(())
-}
-
-/// Variable-length integer reader: if the upper-nibble `len` token was the
-/// max value (15), read additional 0xFF-terminated bytes from `src[*ip..]`
-/// and accumulate. Returns `None` if input is truncated or the accumulator
-/// would overflow.
-///
-/// Mirrors upstream `read_variable_length` (lz4.c:1975).
-#[inline]
-fn read_len(src: &[u8], ip: &mut usize, mut len: usize) -> Option<usize> {
-    if len == 15 {
-        loop {
-            if *ip >= src.len() {
-                return None;
-            }
-            let b = src[*ip] as usize;
-            *ip += 1;
-            len = len.checked_add(b)?;
-            if b != 255 {
-                break;
-            }
-        }
-    }
-    Some(len)
+    })
 }
 
 /// Compute the hash table index for the bytes at `src[pos..]`. On 64-bit
@@ -6495,906 +7333,191 @@ fn frame_header(prefs: FramePrefs) -> Vec<u8> {
     out
 }
 
-/// Parse an LZ4 frame header. On success returns the decoded preferences and
-/// the number of header bytes consumed. Returns an `LZ4F_errorCodes` value on
-/// failure (bad magic, reserved flag set, invalid block size id, bad header
-/// checksum, etc.).
+/// Frame decompression stages. Mirrors upstream `dStage_t` (lz4frame.c),
+/// including its numeric values, which `LZ4F_freeDecompressionContext()`
+/// reports as the context state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum DStage {
+    GetFrameHeader = 0,
+    StoreFrameHeader,
+    Init,
+    GetBlockHeader,
+    StoreBlockHeader,
+    CopyDirect,
+    GetBlockChecksum,
+    GetCBlock,
+    StoreCBlock,
+    FlushOut,
+    GetSuffix,
+    StoreSuffix,
+    GetSFrameSize,
+    StoreSFrameSize,
+    SkipSkippable,
+}
+
+const LZ4F_MIN_FH_SIZE: usize = 7;
+const LZ4F_MAX_FH_SIZE: usize = 19;
+const LZ4F_BH_SIZE: usize = 4;
+const LZ4F_BF_SIZE: usize = 4;
+/// Linked-block history retained for the next block (`64 KB` in upstream).
+const LZ4F_DEC_HISTORY: usize = 64 * 1024;
+/// Allocated size of the history buffer before it gets compacted.
+const LZ4F_DEC_HISTORY_CAP: usize = 4 * LZ4F_DEC_HISTORY;
+
+fn read_le32(src: &[u8]) -> u32 {
+    u32::from_le_bytes([src[0], src[1], src[2], src[3]])
+}
+
+/// Upstream `LZ4F_resetDecompressionContext()`: back to `dstage_getFrameHeader`,
+/// dictionary forgotten, `skipChecksum` cleared, `frameRemainingSize` zeroed.
+/// Internal buffers are kept for reuse, as upstream does.
+fn reset_decompression_ctx(ctx: &mut DecompressionCtx) {
+    ctx.stage = DStage::GetFrameHeader;
+    ctx.dictionary.clear();
+    ctx.skip_checksums = false;
+    ctx.frame_remaining = 0;
+}
+
+/// Append freshly decoded linked-mode output to the decoding history.
+/// Equivalent to upstream `LZ4F_updateDict()`: the next block can reach the
+/// last 64 KiB of (dictionary ++ everything decoded so far in this frame).
+fn append_decode_history(history: &mut Vec<u8>, src: &[u8]) {
+    if src.len() >= LZ4F_DEC_HISTORY {
+        history.clear();
+        history.extend_from_slice(&src[src.len() - LZ4F_DEC_HISTORY..]);
+        return;
+    }
+    if history.len() + src.len() > LZ4F_DEC_HISTORY_CAP {
+        let keep = cmp::min(history.len(), LZ4F_DEC_HISTORY - src.len());
+        let start = history.len() - keep;
+        history.copy_within(start.., 0);
+        history.truncate(keep);
+    }
+    history.extend_from_slice(src);
+}
+
+/// The part of the history a block decoder can reference (`LZ4_DISTANCE_MAX`
+/// bytes at most; anything older is unreachable).
+fn decode_history(history: &[u8]) -> &[u8] {
+    &history[history.len().saturating_sub(LZ4F_DEC_HISTORY)..]
+}
+
+/// `LZ4_decompress_safe_usingDict(src, dst, srcSize, maxBlockSize, dict, dictSize)`.
+fn decompress_frame_block(src: &[u8], dst: &mut [u8], dict: &[u8]) -> Result<usize, usize> {
+    if dict.is_empty() {
+        decompress_block(src, dst)
+    } else {
+        decompress_block_with_dict(src, dst, dict)
+    }
+    .ok_or(ERROR_DECOMPRESSION_FAILED)
+}
+
+/// Translation of upstream `LZ4F_decodeHeader()` (lz4frame.c).
 ///
-/// Mirrors upstream `LZ4F_decodeHeader` (lz4frame.c).
-fn parse_frame_header(src: &[u8]) -> Result<(FramePrefs, usize), usize> {
-    if src.len() < 7 || src[..4] != LZ4F_MAGIC {
-        return if src.len() >= 4 && src[..4] != LZ4F_MAGIC {
-            Err(ERROR_FRAME_TYPE_UNKNOWN)
-        } else {
-            Err(ERROR_BAD_HEADER)
-        };
-    }
-    let flg = src[4];
-    if flg & 0xC0 != 0x40 {
-        return Err(ERROR_HEADER_VERSION_WRONG);
-    }
-    if flg & 0x02 != 0 {
-        return Err(ERROR_RESERVED_FLAG_SET);
-    }
-    let bd = src[5];
-    let block_size_id = (bd >> 4) & 0x07;
-    if bd & 0x8F != 0 {
-        return Err(ERROR_RESERVED_FLAG_SET);
-    }
-    if !(4..=7).contains(&block_size_id) {
-        return Err(ERROR_MAX_BLOCK_SIZE_INVALID);
-    }
-    let mut pos = 6;
-    let mut content_size = 0u64;
-    let mut dict_id = 0u32;
-    if flg & 0x08 != 0 {
-        if src.len() < pos + 8 + 1 {
-            return Err(ERROR_BAD_HEADER);
-        }
-        content_size =
-            u64::from_le_bytes(src[pos..pos + 8].try_into().map_err(|_| ERROR_BAD_HEADER)?);
-        pos += 8;
-    }
-    if flg & 0x01 != 0 {
-        if src.len() < pos + 4 + 1 {
-            return Err(ERROR_BAD_HEADER);
-        }
-        dict_id = u32::from_le_bytes(src[pos..pos + 4].try_into().map_err(|_| ERROR_BAD_HEADER)?);
-        pos += 4;
-    }
-    if src.len() < pos + 1 {
+/// `src` points at the beginning of the frame; `from_header` is true when
+/// `src` is the context's own `header` staging buffer. Updates the frame
+/// info and stage; returns the number of bytes read from `src`.
+fn decode_frame_header(
+    ctx: &mut DecompressionCtx,
+    src: &[u8],
+    from_header: bool,
+) -> Result<usize, usize> {
+    if src.len() < LZ4F_MIN_FH_SIZE {
         return Err(ERROR_BAD_HEADER);
     }
-    let expected_hc = (xxhash32(&src[4..pos], 0) >> 8) as u8;
-    if src[pos] != expected_hc {
+    ctx.skippable = false;
+    ctx.block_size_id = 0;
+    ctx.block_independent = false;
+    ctx.block_checksum = false;
+    ctx.content_checksum = false;
+    ctx.content_size = 0;
+    ctx.dict_id = 0;
+
+    let magic = read_le32(src);
+    if magic & 0xFFFF_FFF0 == LZ4F_SKIPPABLE_MAGIC_MIN {
+        ctx.skippable = true;
+        if from_header {
+            ctx.tmp_in_size = src.len();
+            ctx.tmp_in_target = 8;
+            ctx.stage = DStage::StoreSFrameSize;
+            return Ok(src.len());
+        }
+        ctx.stage = DStage::GetSFrameSize;
+        return Ok(4);
+    }
+    if src[..4] != LZ4F_MAGIC {
+        return Err(ERROR_FRAME_TYPE_UNKNOWN);
+    }
+
+    let flg = src[4];
+    let version = (flg >> 6) & 0x03;
+    let block_checksum = (flg >> 4) & 1 != 0;
+    let block_independent = (flg >> 5) & 1 != 0;
+    let content_size_flag = (flg >> 3) & 1 != 0;
+    let content_checksum = (flg >> 2) & 1 != 0;
+    let dict_id_flag = flg & 1 != 0;
+    if (flg >> 1) & 1 != 0 {
+        return Err(ERROR_RESERVED_FLAG_SET);
+    }
+    if version != 1 {
+        return Err(ERROR_HEADER_VERSION_WRONG);
+    }
+
+    let frame_header_size =
+        LZ4F_MIN_FH_SIZE + if content_size_flag { 8 } else { 0 } + if dict_id_flag { 4 } else { 0 };
+
+    if src.len() < frame_header_size {
+        if !from_header {
+            ctx.header[..src.len()].copy_from_slice(src);
+        }
+        ctx.tmp_in_size = src.len();
+        ctx.tmp_in_target = frame_header_size;
+        ctx.stage = DStage::StoreFrameHeader;
+        return Ok(src.len());
+    }
+
+    let bd = src[5];
+    let block_size_id = (bd >> 4) & 0x07;
+    if (bd >> 7) & 1 != 0 {
+        return Err(ERROR_RESERVED_FLAG_SET);
+    }
+    if block_size_id < 4 {
+        return Err(ERROR_MAX_BLOCK_SIZE_INVALID);
+    }
+    if bd & 0x0F != 0 {
+        return Err(ERROR_RESERVED_FLAG_SET);
+    }
+
+    let hc = (xxhash32(&src[4..frame_header_size - 1], 0) >> 8) as u8;
+    if hc != src[frame_header_size - 1] {
         return Err(ERROR_HEADER_CHECKSUM_INVALID);
     }
-    pos += 1;
-    Ok((
-        FramePrefs {
-            block_size_id,
-            block_independent: flg & 0x20 != 0,
-            block_checksum: flg & 0x10 != 0,
-            content_checksum: flg & 0x04 != 0,
-            content_size,
-            dict_id,
-            compression_level: 0,
-            auto_flush: false,
-            favor_dec_speed: false,
-        },
-        pos,
-    ))
+
+    ctx.block_independent = block_independent;
+    ctx.block_checksum = block_checksum;
+    ctx.content_checksum = content_checksum;
+    ctx.block_size_id = block_size_id;
+    ctx.max_block = block_max_size(block_size_id);
+    if content_size_flag {
+        let content_size = u64::from_le_bytes(src[6..14].try_into().unwrap());
+        ctx.content_size = content_size;
+        ctx.frame_remaining = content_size;
+    }
+    if dict_id_flag {
+        ctx.dict_id = read_le32(&src[frame_header_size - 5..]);
+    }
+    ctx.stage = DStage::Init;
+    Ok(frame_header_size)
 }
 
 /// Returns true if the first 4 bytes of `src` are a skippable-frame magic
 /// number (`0x184D2A50` .. `0x184D2A5F`).
-///
-/// Mirrors the skippable-frame detection in upstream `LZ4F_decompress`
-/// (lz4frame.c).
 fn is_skippable_magic_prefix(src: &[u8]) -> bool {
     if src.len() < 4 {
         return false;
     }
-    let magic = u32::from_le_bytes(src[..4].try_into().unwrap());
+    let magic = read_le32(src);
     (LZ4F_SKIPPABLE_MAGIC_MIN..=LZ4F_SKIPPABLE_MAGIC_MAX).contains(&magic)
-}
-
-/// Total byte length (header + payload) of the skippable frame that starts
-/// at `src`. Returns `None` if `src` does not begin with a skippable magic
-/// or is too short to read the 32-bit length field.
-fn parse_skippable_frame_len(src: &[u8]) -> Option<usize> {
-    if src.len() < 8 || !is_skippable_magic_prefix(src) {
-        return None;
-    }
-    let content_len = u32::from_le_bytes(src[4..8].try_into().ok()?) as usize;
-    content_len.checked_add(8)
-}
-
-/// Try to consume a frame (or skippable) header from `ctx.input`. Returns
-/// `Ok(true)` if a header was parsed (and `ctx.parsed_header` updated) or
-/// the frame was a complete skippable, `Ok(false)` if more input is needed,
-/// and an error code on malformed input.
-///
-/// Mirrors the header-parsing stage of upstream `LZ4F_decompress`
-/// (lz4frame.c, `dstage_getFrameHeader` / `dstage_storeFrameHeader`).
-fn parse_frame_header_if_available(ctx: &mut DecompressionCtx) -> Result<bool, usize> {
-    if ctx.done || ctx.parsed_header {
-        return Ok(true);
-    }
-    if ctx.input.len().saturating_sub(ctx.pos) >= 4
-        && is_skippable_magic_prefix(&ctx.input[ctx.pos..])
-    {
-        if ctx.input.len().saturating_sub(ctx.pos) < 8 {
-            return Ok(false);
-        }
-        let Some(skip_len) = parse_skippable_frame_len(&ctx.input[ctx.pos..]) else {
-            return Err(ERROR_BAD_HEADER);
-        };
-        if ctx.input.len().saturating_sub(ctx.pos) < skip_len {
-            compact_input(ctx);
-            return Ok(false);
-        }
-        ctx.pos += skip_len;
-        ctx.done = true;
-        compact_input(ctx);
-        return Ok(true);
-    }
-    if ctx.input.len().saturating_sub(ctx.pos) < 7 {
-        return Ok(false);
-    }
-    if let Some(header_len) = expected_frame_header_len(&ctx.input[ctx.pos..]) {
-        if ctx.input.len().saturating_sub(ctx.pos) < header_len {
-            return Ok(false);
-        }
-    }
-    let (prefs, header_len) = parse_frame_header(&ctx.input[ctx.pos..])?;
-    ctx.pos += header_len;
-    apply_frame_prefs(ctx, prefs);
-    Ok(true)
-}
-
-/// Copy parsed frame preferences into the decompression context and reset
-/// per-frame state (content checksum running total, block dictionary if no
-/// external dictionary was set, etc.).
-fn apply_frame_prefs(ctx: &mut DecompressionCtx, prefs: FramePrefs) {
-    ctx.parsed_header = true;
-    ctx.block_checksum = prefs.block_checksum;
-    ctx.content_checksum = prefs.content_checksum;
-    ctx.content_size = prefs.content_size;
-    ctx.content_read = 0;
-    ctx.dict_id = prefs.dict_id;
-    ctx.block_independent = prefs.block_independent;
-    ctx.block_max = block_max_size(prefs.block_size_id);
-    if !ctx.external_dictionary {
-        ctx.dictionary.clear();
-    }
-    ctx.external_dictionary = false;
-    ctx.raw_block_remaining = 0;
-    ctx.raw_block_checksum = XxHash32::new(0);
-}
-
-fn start_raw_block(ctx: &mut DecompressionCtx, block_len: usize) {
-    ctx.raw_block_remaining = block_len;
-    ctx.raw_block_checksum = XxHash32::new(0);
-}
-
-macro_rules! dispatch_frame_block_flags {
-    ($ctx:expr, $skip_checksums:expr, $func:ident($($arg:expr),* $(,)?)) => {
-        match (
-            $ctx.block_checksum,
-            $ctx.content_checksum,
-            $ctx.block_independent,
-            $skip_checksums,
-        ) {
-            (false, false, false, false) => $func::<false, false, false, false>($($arg),*),
-            (false, false, false, true) => $func::<false, false, false, true>($($arg),*),
-            (false, false, true, false) => $func::<false, false, true, false>($($arg),*),
-            (false, false, true, true) => $func::<false, false, true, true>($($arg),*),
-            (false, true, false, false) => $func::<false, true, false, false>($($arg),*),
-            (false, true, false, true) => $func::<false, true, false, true>($($arg),*),
-            (false, true, true, false) => $func::<false, true, true, false>($($arg),*),
-            (false, true, true, true) => $func::<false, true, true, true>($($arg),*),
-            (true, false, false, false) => $func::<true, false, false, false>($($arg),*),
-            (true, false, false, true) => $func::<true, false, false, true>($($arg),*),
-            (true, false, true, false) => $func::<true, false, true, false>($($arg),*),
-            (true, false, true, true) => $func::<true, false, true, true>($($arg),*),
-            (true, true, false, false) => $func::<true, true, false, false>($($arg),*),
-            (true, true, false, true) => $func::<true, true, false, true>($($arg),*),
-            (true, true, true, false) => $func::<true, true, true, false>($($arg),*),
-            (true, true, true, true) => $func::<true, true, true, true>($($arg),*),
-        }
-    };
-}
-
-fn update_raw_block_output<
-    const BLOCK_CHECKSUM: bool,
-    const CONTENT_CHECKSUM: bool,
-    const BLOCK_INDEPENDENT: bool,
-    const SKIP_CHECKSUMS: bool,
->(
-    ctx: &mut DecompressionCtx,
-    bytes: &[u8],
-) {
-    if BLOCK_CHECKSUM && !SKIP_CHECKSUMS {
-        ctx.raw_block_checksum.update(bytes);
-    }
-    if CONTENT_CHECKSUM {
-        ctx.content_hasher.update(bytes);
-    }
-    ctx.content_read += bytes.len() as u64;
-    if BLOCK_INDEPENDENT {
-        ctx.dictionary.clear();
-    } else {
-        append_hc_dictionary(&mut ctx.dictionary, bytes);
-    }
-}
-
-fn validate_content_size_after_block(ctx: &DecompressionCtx) -> Result<(), usize> {
-    if ctx.content_size != 0 && ctx.content_read > ctx.content_size {
-        Err(ERROR_FRAME_SIZE_WRONG)
-    } else {
-        Ok(())
-    }
-}
-
-fn consume_frame_end_from_slice<
-    const BLOCK_CHECKSUM: bool,
-    const CONTENT_CHECKSUM: bool,
-    const BLOCK_INDEPENDENT: bool,
-    const SKIP_CHECKSUMS: bool,
->(
-    ctx: &mut DecompressionCtx,
-    src: &[u8],
-    consumed: &mut usize,
-) -> Option<Result<(), usize>> {
-    if src.len().saturating_sub(*consumed) < 4 {
-        return None;
-    }
-    let end_mark = u32::from_le_bytes(src[*consumed..*consumed + 4].try_into().unwrap());
-    if end_mark != 0 {
-        return Some(Ok(()));
-    }
-    let trailer = if CONTENT_CHECKSUM { 4 } else { 0 };
-    if src.len().saturating_sub(*consumed) < 4 + trailer {
-        return None;
-    }
-    *consumed += 4;
-    if CONTENT_CHECKSUM {
-        let stored = u32::from_le_bytes(src[*consumed..*consumed + 4].try_into().unwrap());
-        *consumed += 4;
-        if !SKIP_CHECKSUMS && stored != ctx.content_hasher.digest() {
-            return Some(Err(ERROR_CHECKSUM_INVALID));
-        }
-    }
-    if ctx.content_size != 0 && ctx.content_read != ctx.content_size {
-        return Some(Err(ERROR_FRAME_SIZE_WRONG));
-    }
-    ctx.done = true;
-    Some(Ok(()))
-}
-
-fn consume_frame_end_from_input<
-    const BLOCK_CHECKSUM: bool,
-    const CONTENT_CHECKSUM: bool,
-    const BLOCK_INDEPENDENT: bool,
-    const SKIP_CHECKSUMS: bool,
->(
-    ctx: &mut DecompressionCtx,
-) -> Option<Result<(), usize>> {
-    if ctx.input.len().saturating_sub(ctx.pos) < 4 {
-        return None;
-    }
-    let end_mark = u32::from_le_bytes(ctx.input[ctx.pos..ctx.pos + 4].try_into().unwrap());
-    if end_mark != 0 {
-        return Some(Ok(()));
-    }
-    let trailer = if CONTENT_CHECKSUM { 4 } else { 0 };
-    if ctx.input.len().saturating_sub(ctx.pos) < 4 + trailer {
-        return None;
-    }
-    ctx.pos += 4;
-    if CONTENT_CHECKSUM {
-        let stored = u32::from_le_bytes(ctx.input[ctx.pos..ctx.pos + 4].try_into().unwrap());
-        ctx.pos += 4;
-        if !SKIP_CHECKSUMS && stored != ctx.content_hasher.digest() {
-            return Some(Err(ERROR_CHECKSUM_INVALID));
-        }
-    }
-    if ctx.content_size != 0 && ctx.content_read != ctx.content_size {
-        return Some(Err(ERROR_FRAME_SIZE_WRONG));
-    }
-    ctx.done = true;
-    Some(Ok(()))
-}
-
-fn finish_raw_block_checksum_from_slice<
-    const BLOCK_CHECKSUM: bool,
-    const CONTENT_CHECKSUM: bool,
-    const BLOCK_INDEPENDENT: bool,
-    const SKIP_CHECKSUMS: bool,
->(
-    ctx: &mut DecompressionCtx,
-    src: &[u8],
-    consumed: &mut usize,
-) -> Option<Result<(), usize>> {
-    if ctx.raw_block_remaining != 0 || !BLOCK_CHECKSUM {
-        return Some(Ok(()));
-    }
-    if src.len().saturating_sub(*consumed) < 4 {
-        return None;
-    }
-    let stored = u32::from_le_bytes(src[*consumed..*consumed + 4].try_into().unwrap());
-    *consumed += 4;
-    if !SKIP_CHECKSUMS && stored != ctx.raw_block_checksum.digest() {
-        return Some(Err(ERROR_BLOCK_CHECKSUM_INVALID));
-    }
-    Some(Ok(()))
-}
-
-fn finish_raw_block_checksum_from_input<
-    const BLOCK_CHECKSUM: bool,
-    const CONTENT_CHECKSUM: bool,
-    const BLOCK_INDEPENDENT: bool,
-    const SKIP_CHECKSUMS: bool,
->(
-    ctx: &mut DecompressionCtx,
-) -> Option<Result<(), usize>> {
-    if ctx.raw_block_remaining != 0 || !BLOCK_CHECKSUM {
-        return Some(Ok(()));
-    }
-    if ctx.input.len().saturating_sub(ctx.pos) < 4 {
-        compact_input(ctx);
-        return None;
-    }
-    let stored = u32::from_le_bytes(ctx.input[ctx.pos..ctx.pos + 4].try_into().unwrap());
-    ctx.pos += 4;
-    if !SKIP_CHECKSUMS && stored != ctx.raw_block_checksum.digest() {
-        return Some(Err(ERROR_BLOCK_CHECKSUM_INVALID));
-    }
-    Some(Ok(()))
-}
-
-fn try_copy_raw_block_slice_to_dst(
-    ctx: &mut DecompressionCtx,
-    src: &[u8],
-    dst: &mut [u8],
-    skip_checksums: bool,
-) -> Option<Result<(usize, usize), usize>> {
-    dispatch_frame_block_flags!(
-        ctx,
-        skip_checksums,
-        try_copy_raw_block_slice_to_dst_spec(ctx, src, dst)
-    )
-}
-
-fn try_copy_raw_block_slice_to_dst_spec<
-    const BLOCK_CHECKSUM: bool,
-    const CONTENT_CHECKSUM: bool,
-    const BLOCK_INDEPENDENT: bool,
-    const SKIP_CHECKSUMS: bool,
->(
-    ctx: &mut DecompressionCtx,
-    src: &[u8],
-    dst: &mut [u8],
-) -> Option<Result<(usize, usize), usize>> {
-    if ctx.raw_block_remaining == 0 {
-        return None;
-    }
-    let to_copy = cmp::min(ctx.raw_block_remaining, cmp::min(src.len(), dst.len()));
-    if to_copy > 0 {
-        unsafe {
-            ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr(), to_copy);
-        }
-        update_raw_block_output::<
-            BLOCK_CHECKSUM,
-            CONTENT_CHECKSUM,
-            BLOCK_INDEPENDENT,
-            SKIP_CHECKSUMS,
-        >(ctx, &dst[..to_copy]);
-        ctx.raw_block_remaining -= to_copy;
-    }
-    let mut consumed = to_copy;
-    if ctx.raw_block_remaining == 0 {
-        match finish_raw_block_checksum_from_slice::<
-            BLOCK_CHECKSUM,
-            CONTENT_CHECKSUM,
-            BLOCK_INDEPENDENT,
-            SKIP_CHECKSUMS,
-        >(ctx, src, &mut consumed)
-        {
-            Some(Ok(())) => {}
-            Some(Err(code)) => return Some(Err(code)),
-            None => {}
-        }
-        if let Err(code) = validate_content_size_after_block(ctx) {
-            return Some(Err(code));
-        }
-        match consume_frame_end_from_slice::<
-            BLOCK_CHECKSUM,
-            CONTENT_CHECKSUM,
-            BLOCK_INDEPENDENT,
-            SKIP_CHECKSUMS,
-        >(ctx, src, &mut consumed)
-        {
-            Some(Ok(())) | None => {}
-            Some(Err(code)) => return Some(Err(code)),
-        }
-    }
-    Some(Ok((consumed, to_copy)))
-}
-
-fn copy_raw_block_from_input_to_dst(
-    ctx: &mut DecompressionCtx,
-    dst: &mut [u8],
-    skip_checksums: bool,
-) -> Option<Result<usize, usize>> {
-    dispatch_frame_block_flags!(
-        ctx,
-        skip_checksums,
-        copy_raw_block_from_input_to_dst_spec(ctx, dst)
-    )
-}
-
-fn copy_raw_block_from_input_to_dst_spec<
-    const BLOCK_CHECKSUM: bool,
-    const CONTENT_CHECKSUM: bool,
-    const BLOCK_INDEPENDENT: bool,
-    const SKIP_CHECKSUMS: bool,
->(
-    ctx: &mut DecompressionCtx,
-    dst: &mut [u8],
-) -> Option<Result<usize, usize>> {
-    if ctx.raw_block_remaining == 0 {
-        return None;
-    }
-    let available = ctx.input.len().saturating_sub(ctx.pos);
-    let to_copy = cmp::min(ctx.raw_block_remaining, cmp::min(available, dst.len()));
-    if to_copy > 0 {
-        unsafe {
-            ptr::copy_nonoverlapping(ctx.input.as_ptr().add(ctx.pos), dst.as_mut_ptr(), to_copy);
-        }
-        ctx.pos += to_copy;
-        update_raw_block_output::<
-            BLOCK_CHECKSUM,
-            CONTENT_CHECKSUM,
-            BLOCK_INDEPENDENT,
-            SKIP_CHECKSUMS,
-        >(ctx, &dst[..to_copy]);
-        ctx.raw_block_remaining -= to_copy;
-    }
-    if ctx.raw_block_remaining == 0 {
-        match finish_raw_block_checksum_from_input::<
-            BLOCK_CHECKSUM,
-            CONTENT_CHECKSUM,
-            BLOCK_INDEPENDENT,
-            SKIP_CHECKSUMS,
-        >(ctx)
-        {
-            Some(Ok(())) => {}
-            Some(Err(code)) => return Some(Err(code)),
-            None => {}
-        }
-        if let Err(code) = validate_content_size_after_block(ctx) {
-            return Some(Err(code));
-        }
-        match consume_frame_end_from_input::<
-            BLOCK_CHECKSUM,
-            CONTENT_CHECKSUM,
-            BLOCK_INDEPENDENT,
-            SKIP_CHECKSUMS,
-        >(ctx)
-        {
-            Some(Ok(())) | None => {}
-            Some(Err(code)) => return Some(Err(code)),
-        }
-    }
-    compact_input(ctx);
-    Some(Ok(to_copy))
-}
-
-/// Reconstruct an `LZ4F_frameInfo_t` C struct from the current decompression
-/// context state, for callers of `LZ4F_getFrameInfo`.
-///
-/// Mirrors upstream `LZ4F_getFrameInfo` (lz4frame.c).
-fn frame_info_from_decompression_ctx(ctx: &DecompressionCtx) -> LZ4FFrameInfo {
-    LZ4FFrameInfo {
-        block_size_id: match ctx.block_max {
-            n if n == 256 * 1024 => BlockSize::Max256KB,
-            n if n == 1024 * 1024 => BlockSize::Max1MB,
-            n if n == 4 * 1024 * 1024 => BlockSize::Max4MB,
-            _ => BlockSize::Max64KB,
-        },
-        block_mode: if ctx.block_independent {
-            BlockMode::Independent
-        } else {
-            BlockMode::Linked
-        },
-        content_checksum_flag: if ctx.content_checksum {
-            ContentChecksum::ChecksumEnabled
-        } else {
-            ContentChecksum::NoChecksum
-        },
-        frame_type: FrameType::Frame,
-        content_size: ctx.content_size,
-        dict_id: ctx.dict_id,
-        block_checksum_flag: if ctx.block_checksum {
-            BlockChecksum::BlockChecksumEnabled
-        } else {
-            BlockChecksum::NoBlockChecksum
-        },
-    }
-}
-
-/// Decode the next frame block from `ctx.input` directly into `dst`,
-/// avoiding the staging `ctx.pending` buffer. Returns:
-/// - `None` when more input is needed, when `dst` is too small to receive a
-///   worst-case block, or when there is pending output not yet consumed.
-/// - `Some(Ok(written))` on a successful block decode (or end-of-frame, with
-///   `written = 0`).
-/// - `Some(Err(code))` on malformed input.
-///
-/// Mirrors the in-place fast path of upstream `LZ4F_decompress` (lz4frame.c).
-fn try_decompress_frame_block_to_dst(
-    ctx: &mut DecompressionCtx,
-    dst: &mut [u8],
-    skip_checksums: bool,
-) -> Option<Result<usize, usize>> {
-    dispatch_frame_block_flags!(
-        ctx,
-        skip_checksums,
-        try_decompress_frame_block_to_dst_spec(ctx, dst)
-    )
-}
-
-fn try_decompress_frame_block_to_dst_spec<
-    const BLOCK_CHECKSUM: bool,
-    const CONTENT_CHECKSUM: bool,
-    const BLOCK_INDEPENDENT: bool,
-    const SKIP_CHECKSUMS: bool,
->(
-    ctx: &mut DecompressionCtx,
-    dst: &mut [u8],
-) -> Option<Result<usize, usize>> {
-    if ctx.done || !ctx.parsed_header || !pending_is_empty(ctx) {
-        return None;
-    }
-    if ctx.input.len().saturating_sub(ctx.pos) < 4 {
-        compact_input(ctx);
-        return None;
-    }
-    let block_header = u32::from_le_bytes(ctx.input[ctx.pos..ctx.pos + 4].try_into().unwrap());
-    let raw = block_header & 0x8000_0000 != 0;
-    let block_len = (block_header & 0x7FFF_FFFF) as usize;
-    if block_len == 0 {
-        return None;
-    }
-    if block_len > ctx.block_max {
-        return Some(Err(ERROR_MAX_BLOCK_SIZE_INVALID));
-    }
-    let checksum_len = if BLOCK_CHECKSUM { 4 } else { 0 };
-    if raw {
-        ctx.pos += 4;
-        start_raw_block(ctx, block_len);
-        return copy_raw_block_from_input_to_dst_spec::<
-            BLOCK_CHECKSUM,
-            CONTENT_CHECKSUM,
-            BLOCK_INDEPENDENT,
-            SKIP_CHECKSUMS,
-        >(ctx, dst);
-    }
-    if ctx.input.len().saturating_sub(ctx.pos) < 4 + block_len + checksum_len {
-        compact_input(ctx);
-        return None;
-    }
-    if dst.len() < ctx.block_max {
-        return None;
-    }
-
-    ctx.pos += 4;
-    let block_start = ctx.pos;
-    let block_end = block_start + block_len;
-    if BLOCK_CHECKSUM && !SKIP_CHECKSUMS {
-        let stored = u32::from_le_bytes(
-            ctx.input[block_end..block_end + checksum_len]
-                .try_into()
-                .unwrap(),
-        );
-        if stored != xxhash32(&ctx.input[block_start..block_end], 0) {
-            return Some(Err(ERROR_BLOCK_CHECKSUM_INVALID));
-        }
-    }
-
-    let n = if BLOCK_INDEPENDENT && ctx.dictionary.is_empty() {
-        decompress_block(&ctx.input[block_start..block_end], dst)
-    } else {
-        decompress_block_with_dict(&ctx.input[block_start..block_end], dst, &ctx.dictionary)
-    };
-    let written = match n {
-        Some(n) => n,
-        None => return Some(Err(ERROR_DECOMPRESSION_FAILED)),
-    };
-
-    if CONTENT_CHECKSUM {
-        ctx.content_hasher.update(&dst[..written]);
-    }
-    ctx.content_read += written as u64;
-    if BLOCK_INDEPENDENT {
-        ctx.dictionary.clear();
-    } else {
-        append_hc_dictionary(&mut ctx.dictionary, &dst[..written]);
-    }
-    ctx.pos = block_end + checksum_len;
-    if ctx.content_size != 0 && ctx.content_read > ctx.content_size {
-        return Some(Err(ERROR_FRAME_SIZE_WRONG));
-    }
-    if ctx.content_size != 0 {
-        let trailer = if CONTENT_CHECKSUM { 4 } else { 0 };
-        if ctx.input.len().saturating_sub(ctx.pos) >= 4 {
-            let end_mark = u32::from_le_bytes(ctx.input[ctx.pos..ctx.pos + 4].try_into().unwrap());
-            if end_mark != 0 {
-                if ctx.content_read >= ctx.content_size {
-                    return Some(Err(ERROR_FRAME_SIZE_WRONG));
-                }
-            } else if ctx.content_read != ctx.content_size {
-                return Some(Err(ERROR_FRAME_SIZE_WRONG));
-            } else if ctx.input.len().saturating_sub(ctx.pos) >= 4 + trailer {
-                ctx.pos += 4;
-                if CONTENT_CHECKSUM {
-                    let stored =
-                        u32::from_le_bytes(ctx.input[ctx.pos..ctx.pos + 4].try_into().unwrap());
-                    if !SKIP_CHECKSUMS && stored != ctx.content_hasher.digest() {
-                        return Some(Err(ERROR_CHECKSUM_INVALID));
-                    }
-                    ctx.pos += 4;
-                }
-                ctx.done = true;
-            }
-        }
-    }
-    compact_input(ctx);
-    Some(Ok(written))
-}
-
-/// Variant of `try_decompress_frame_block_to_dst` that reads a single block
-/// from the caller-provided `src` slice (rather than from `ctx.input`),
-/// returning `(input_consumed, output_written)` on success. Used when the
-/// caller wants to drive decompression block-at-a-time without accumulating
-/// input inside the context.
-///
-/// Mirrors the in-place block-decompression path of upstream `LZ4F_decompress`
-/// (lz4frame.c).
-fn try_decompress_frame_block_slice_to_dst(
-    ctx: &mut DecompressionCtx,
-    src: &[u8],
-    dst: &mut [u8],
-    skip_checksums: bool,
-) -> Option<Result<(usize, usize), usize>> {
-    dispatch_frame_block_flags!(
-        ctx,
-        skip_checksums,
-        try_decompress_frame_block_slice_to_dst_spec(ctx, src, dst)
-    )
-}
-
-fn try_decompress_frame_block_slice_to_dst_spec<
-    const BLOCK_CHECKSUM: bool,
-    const CONTENT_CHECKSUM: bool,
-    const BLOCK_INDEPENDENT: bool,
-    const SKIP_CHECKSUMS: bool,
->(
-    ctx: &mut DecompressionCtx,
-    src: &[u8],
-    dst: &mut [u8],
-) -> Option<Result<(usize, usize), usize>> {
-    if src.len() < 4 {
-        return None;
-    }
-    let block_header = u32::from_le_bytes(src[..4].try_into().unwrap());
-    let raw = block_header & 0x8000_0000 != 0;
-    let block_len = (block_header & 0x7FFF_FFFF) as usize;
-    if block_len == 0 {
-        let trailer = if CONTENT_CHECKSUM { 4 } else { 0 };
-        if src.len() < 4 + trailer {
-            return None;
-        }
-        if CONTENT_CHECKSUM && !SKIP_CHECKSUMS {
-            let stored = u32::from_le_bytes(src[4..8].try_into().unwrap());
-            if stored != ctx.content_hasher.digest() {
-                return Some(Err(ERROR_CHECKSUM_INVALID));
-            }
-        }
-        if ctx.content_size != 0 && ctx.content_read != ctx.content_size {
-            return Some(Err(ERROR_FRAME_SIZE_WRONG));
-        }
-        ctx.done = true;
-        return Some(Ok((4 + trailer, 0)));
-    }
-    if block_len > ctx.block_max {
-        return Some(Err(ERROR_MAX_BLOCK_SIZE_INVALID));
-    }
-
-    let checksum_len = if BLOCK_CHECKSUM { 4 } else { 0 };
-    if raw {
-        start_raw_block(ctx, block_len);
-        return try_copy_raw_block_slice_to_dst_spec::<
-            BLOCK_CHECKSUM,
-            CONTENT_CHECKSUM,
-            BLOCK_INDEPENDENT,
-            SKIP_CHECKSUMS,
-        >(ctx, &src[4..], dst)
-        .map(|result| result.map(|(consumed, written)| (consumed + 4, written)));
-    }
-    if src.len() < 4 + block_len + checksum_len {
-        return None;
-    }
-    if dst.len() < ctx.block_max {
-        return None;
-    }
-
-    let block_start = 4;
-    let block_end = block_start + block_len;
-    if BLOCK_CHECKSUM && !SKIP_CHECKSUMS {
-        let stored =
-            u32::from_le_bytes(src[block_end..block_end + checksum_len].try_into().unwrap());
-        if stored != xxhash32(&src[block_start..block_end], 0) {
-            return Some(Err(ERROR_BLOCK_CHECKSUM_INVALID));
-        }
-    }
-
-    let n = if BLOCK_INDEPENDENT && ctx.dictionary.is_empty() {
-        decompress_block(&src[block_start..block_end], dst)
-    } else {
-        decompress_block_with_dict(&src[block_start..block_end], dst, &ctx.dictionary)
-    };
-    let written = match n {
-        Some(n) => n,
-        None => return Some(Err(ERROR_DECOMPRESSION_FAILED)),
-    };
-
-    if CONTENT_CHECKSUM {
-        ctx.content_hasher.update(&dst[..written]);
-    }
-    ctx.content_read += written as u64;
-    if BLOCK_INDEPENDENT {
-        ctx.dictionary.clear();
-    } else {
-        append_hc_dictionary(&mut ctx.dictionary, &dst[..written]);
-    }
-    if ctx.content_size != 0 && ctx.content_read > ctx.content_size {
-        return Some(Err(ERROR_FRAME_SIZE_WRONG));
-    }
-    Some(Ok((4 + block_len + checksum_len, written)))
-}
-
-/// Drain as much of `ctx.input` as possible into `ctx.pending`, parsing the
-/// frame header if not yet done and then decoding whole blocks until either
-/// input runs out, output is produced (and must be consumed by the caller
-/// before more is generated), or the end-of-frame marker is reached.
-///
-/// Mirrors the staged decompression loop of upstream `LZ4F_decompress`
-/// (lz4frame.c).
-fn parse_available_frame(ctx: &mut DecompressionCtx, skip_checksums: bool) -> Result<(), usize> {
-    dispatch_frame_block_flags!(ctx, skip_checksums, parse_available_frame_spec(ctx))
-}
-
-fn parse_available_frame_spec<
-    const BLOCK_CHECKSUM: bool,
-    const CONTENT_CHECKSUM: bool,
-    const BLOCK_INDEPENDENT: bool,
-    const SKIP_CHECKSUMS: bool,
->(
-    ctx: &mut DecompressionCtx,
-) -> Result<(), usize> {
-    if ctx.done {
-        return Ok(());
-    }
-    if !parse_frame_header_if_available(ctx)? || ctx.done {
-        return Ok(());
-    }
-
-    loop {
-        if ctx.input.len().saturating_sub(ctx.pos) < 4 {
-            compact_input(ctx);
-            return Ok(());
-        }
-        let block_header = u32::from_le_bytes(ctx.input[ctx.pos..ctx.pos + 4].try_into().unwrap());
-        let raw = block_header & 0x8000_0000 != 0;
-        let block_len = (block_header & 0x7FFF_FFFF) as usize;
-        if block_len == 0 {
-            let trailer = if CONTENT_CHECKSUM { 4 } else { 0 };
-            if ctx.input.len().saturating_sub(ctx.pos) < 4 + trailer {
-                compact_input(ctx);
-                return Ok(());
-            }
-            ctx.pos += 4;
-            if CONTENT_CHECKSUM {
-                let stored =
-                    u32::from_le_bytes(ctx.input[ctx.pos..ctx.pos + 4].try_into().unwrap());
-                if !SKIP_CHECKSUMS && stored != ctx.content_hasher.digest() {
-                    return Err(ERROR_CHECKSUM_INVALID);
-                }
-                ctx.pos += 4;
-            }
-            if ctx.content_size != 0 && ctx.content_read != ctx.content_size {
-                return Err(ERROR_FRAME_SIZE_WRONG);
-            }
-            ctx.done = true;
-            compact_input(ctx);
-            return Ok(());
-        }
-        if block_len > ctx.block_max {
-            return Err(ERROR_MAX_BLOCK_SIZE_INVALID);
-        }
-        let checksum_len = if BLOCK_CHECKSUM { 4 } else { 0 };
-        ctx.pos += 4;
-        let block_start = ctx.pos;
-        if raw {
-            start_raw_block(ctx, block_len);
-            compact_input(ctx);
-            return Ok(());
-        }
-        if ctx.input.len().saturating_sub(ctx.pos - 4) < 4 + block_len + checksum_len {
-            ctx.pos -= 4;
-            compact_input(ctx);
-            return Ok(());
-        }
-        let block_end = block_start + block_len;
-        if BLOCK_CHECKSUM && !SKIP_CHECKSUMS {
-            let stored = u32::from_le_bytes(
-                ctx.input[block_end..block_end + checksum_len]
-                    .try_into()
-                    .unwrap(),
-            );
-            if stored != xxhash32(&ctx.input[block_start..block_end], 0) {
-                return Err(ERROR_BLOCK_CHECKSUM_INVALID);
-            }
-        }
-        let mut out = vec![0u8; ctx.block_max];
-        let n = if BLOCK_INDEPENDENT && ctx.dictionary.is_empty() {
-            decompress_block(&ctx.input[block_start..block_end], &mut out)
-        } else {
-            decompress_block_with_dict(
-                &ctx.input[block_start..block_end],
-                &mut out,
-                &ctx.dictionary,
-            )
-        }
-        .ok_or(ERROR_DECOMPRESSION_FAILED)?;
-        if CONTENT_CHECKSUM {
-            ctx.content_hasher.update(&out[..n]);
-        }
-        ctx.content_read += n as u64;
-        ctx.pending.extend_from_slice(&out[..n]);
-        if BLOCK_INDEPENDENT {
-            ctx.dictionary.clear();
-        } else {
-            append_hc_dictionary(&mut ctx.dictionary, &out[..n]);
-        }
-        ctx.pos = block_end + checksum_len;
-        if ctx.content_size != 0 && ctx.content_read > ctx.content_size {
-            return Err(ERROR_FRAME_SIZE_WRONG);
-        }
-        if !pending_is_empty(ctx) {
-            compact_input(ctx);
-            return Ok(());
-        }
-    }
-}
-
-/// Number of decoded bytes still queued in `ctx.pending` waiting to be
-/// handed back to the caller.
-fn pending_len(ctx: &DecompressionCtx) -> usize {
-    ctx.pending.len().saturating_sub(ctx.pending_pos)
-}
-
-/// True if there is no decoded output queued in `ctx.pending`.
-fn pending_is_empty(ctx: &DecompressionCtx) -> bool {
-    pending_len(ctx) == 0
-}
-
-/// Drop the already-consumed prefix of `ctx.input`, shifting any remaining
-/// buffered bytes to the front so the buffer doesn't grow unboundedly across
-/// streaming calls.
-fn compact_input(ctx: &mut DecompressionCtx) {
-    if ctx.pos > 0 {
-        if ctx.pos >= ctx.input.len() {
-            ctx.input.clear();
-        } else {
-            ctx.input.drain(..ctx.pos);
-        }
-        ctx.pos = 0;
-    }
-}
-
-/// Compute how many bytes of the current `LZ4F_decompress` call's input
-/// have been consumed: all of it while still mid-frame, but only up to the
-/// frame-end marker when `done` is set so callers can detect trailing data.
-fn consumed_from_call(done: bool, src_size: usize, remaining_input_len: usize) -> usize {
-    if !done {
-        return src_size;
-    }
-    let remaining_from_call = cmp::min(remaining_input_len, src_size);
-    src_size.saturating_sub(remaining_from_call)
 }
 
 /// Given the first few bytes of a frame, compute the full header length
@@ -7406,7 +7529,7 @@ fn expected_frame_header_len(src: &[u8]) -> Option<usize> {
         return None;
     }
     let flg = src[4];
-    let mut len = 7;
+    let mut len = LZ4F_MIN_FH_SIZE;
     if flg & 0x08 != 0 {
         len += 8;
     }
@@ -7416,65 +7539,428 @@ fn expected_frame_header_len(src: &[u8]) -> Option<usize> {
     Some(len)
 }
 
-/// The "size hint" returned by `LZ4F_decompress`: a lower bound on how much
-/// more input the decoder needs to make progress (parse the rest of the
-/// header, finish the current block, or read the next block header).
-///
-/// Mirrors the `nextSrcSizeHint` return value of upstream `LZ4F_decompress`
-/// (lz4frame.c).
-fn frame_hint(ctx: &DecompressionCtx) -> usize {
-    if !ctx.parsed_header {
-        let available = ctx.input.len().saturating_sub(ctx.pos);
-        let expected = if available >= 5 {
-            expected_frame_header_len(&ctx.input[ctx.pos..]).unwrap_or(7)
-        } else {
-            7
-        };
-        expected.saturating_sub(available)
-    } else if ctx.raw_block_remaining > 0 {
-        ctx.raw_block_remaining + if ctx.block_checksum { 4 } else { 0 } + 4
-    } else if pending_is_empty(ctx) {
-        let available = ctx.input.len().saturating_sub(ctx.pos);
-        if available < 4 {
-            return 4 - available;
+/// Decode a block header (the "decode block header" section of upstream
+/// `LZ4F_decompress`). Returns `Some(hint)` when the state machine must stop.
+fn decode_frame_block_header(
+    ctx: &mut DecompressionCtx,
+    block_header: u32,
+    dst_full: bool,
+    src_empty: bool,
+) -> Result<Option<usize>, usize> {
+    let next_cblock_size = (block_header & 0x7FFF_FFFF) as usize;
+    let crc_size = if ctx.block_checksum { LZ4F_BF_SIZE } else { 0 };
+    if block_header == 0 {
+        ctx.stage = DStage::GetSuffix;
+        return Ok(None);
+    }
+    if next_cblock_size > ctx.max_block {
+        return Err(ERROR_MAX_BLOCK_SIZE_INVALID);
+    }
+    if block_header & 0x8000_0000 != 0 {
+        ctx.tmp_in_target = next_cblock_size;
+        if ctx.block_checksum {
+            ctx.block_hasher = XxHash32::new(0);
         }
-        let block_header = u32::from_le_bytes(ctx.input[ctx.pos..ctx.pos + 4].try_into().unwrap());
-        let block_len = (block_header & 0x7FFF_FFFF) as usize;
-        let needed = if block_len == 0 {
-            4 + if ctx.content_checksum { 4 } else { 0 }
+        ctx.stage = DStage::CopyDirect;
+        return Ok(None);
+    }
+    ctx.tmp_in_target = next_cblock_size + crc_size;
+    ctx.stage = DStage::GetCBlock;
+    if dst_full || src_empty {
+        return Ok(Some(LZ4F_BH_SIZE + next_cblock_size + crc_size));
+    }
+    Ok(None)
+}
+
+/// Decode a complete compressed block (`block` holds `tmpInTarget` bytes,
+/// block checksum included). Decodes straight into `dst` when it can hold a
+/// full block, otherwise into `tmp_out` and switches to `dstage_flushOut`.
+/// Returns the number of bytes written into `dst`.
+fn decode_frame_cblock(
+    ctx: &mut DecompressionCtx,
+    block: &[u8],
+    dst: &mut [u8],
+) -> Result<usize, usize> {
+    let mut block_len = ctx.tmp_in_target;
+    if ctx.block_checksum {
+        block_len -= 4;
+        ctx.tmp_in_target = block_len;
+        let read_crc = read_le32(&block[block_len..]);
+        let calc_crc = xxhash32(&block[..block_len], 0);
+        if read_crc != calc_crc {
+            return Err(ERROR_BLOCK_CHECKSUM_INVALID);
+        }
+    }
+    let block = &block[..block_len];
+    let max_block = ctx.max_block;
+
+    if dst.len() >= max_block {
+        let out = &mut dst[..max_block];
+        let decoded = decompress_frame_block(block, out, decode_history(&ctx.dictionary))?;
+        let out = &out[..decoded];
+        if ctx.content_checksum && !ctx.skip_checksums {
+            ctx.content_hasher.update(out);
+        }
+        if ctx.content_size != 0 {
+            ctx.frame_remaining = ctx.frame_remaining.wrapping_sub(decoded as u64);
+        }
+        if !ctx.block_independent {
+            append_decode_history(&mut ctx.dictionary, out);
+        }
+        ctx.stage = DStage::GetBlockHeader;
+        return Ok(decoded);
+    }
+
+    let mut tmp_out = std::mem::take(&mut ctx.tmp_out);
+    let result = decompress_frame_block(
+        block,
+        &mut tmp_out[..max_block],
+        decode_history(&ctx.dictionary),
+    );
+    let decoded = match result {
+        Ok(n) => n,
+        Err(code) => {
+            ctx.tmp_out = tmp_out;
+            return Err(code);
+        }
+    };
+    let out = &tmp_out[..decoded];
+    if ctx.content_checksum && !ctx.skip_checksums {
+        ctx.content_hasher.update(out);
+    }
+    if ctx.content_size != 0 {
+        ctx.frame_remaining = ctx.frame_remaining.wrapping_sub(decoded as u64);
+    }
+    if !ctx.block_independent {
+        append_decode_history(&mut ctx.dictionary, out);
+    }
+    ctx.tmp_out = tmp_out;
+    ctx.tmp_out_size = decoded;
+    ctx.tmp_out_start = 0;
+    ctx.stage = DStage::FlushOut;
+    Ok(0)
+}
+
+/// Translation of the upstream `LZ4F_decompress()` state machine
+/// (lz4frame.c). Returns `(srcConsumed, dstWritten, nextSrcSizeHint)`.
+///
+/// Linked-block history is kept in `ctx.dictionary` (owned), so upstream's
+/// post-loop "preserve history within tmpOut" step and `stableDst` have no
+/// observable effect here.
+fn frame_decompress(
+    ctx: &mut DecompressionCtx,
+    dst: &mut [u8],
+    src: &[u8],
+) -> Result<(usize, usize, usize), usize> {
+    let mut sp = 0usize;
+    let mut dp = 0usize;
+    let mut hint = 1usize;
+
+    loop {
+        match ctx.stage {
+            DStage::GetFrameHeader => {
+                if src.len() - sp >= LZ4F_MAX_FH_SIZE {
+                    sp += decode_frame_header(ctx, &src[sp..], false)?;
+                    continue;
+                }
+                ctx.tmp_in_size = 0;
+                if src.len() == sp {
+                    return Ok((sp, dp, LZ4F_MIN_FH_SIZE));
+                }
+                ctx.tmp_in_target = LZ4F_MIN_FH_SIZE;
+                ctx.stage = DStage::StoreFrameHeader;
+            }
+
+            DStage::StoreFrameHeader => {
+                let n = cmp::min(ctx.tmp_in_target - ctx.tmp_in_size, src.len() - sp);
+                ctx.header[ctx.tmp_in_size..ctx.tmp_in_size + n].copy_from_slice(&src[sp..sp + n]);
+                ctx.tmp_in_size += n;
+                sp += n;
+                if ctx.tmp_in_size < ctx.tmp_in_target {
+                    hint = (ctx.tmp_in_target - ctx.tmp_in_size) + LZ4F_BH_SIZE;
+                    break;
+                }
+                let header = ctx.header;
+                let target = ctx.tmp_in_target;
+                decode_frame_header(ctx, &header[..target], true)?;
+            }
+
+            DStage::Init => {
+                if ctx.content_checksum {
+                    ctx.content_hasher = XxHash32::new(0);
+                }
+                if ctx.tmp_in.len() < ctx.max_block + LZ4F_BF_SIZE {
+                    ctx.tmp_in = vec![0u8; ctx.max_block + LZ4F_BF_SIZE];
+                }
+                if ctx.tmp_out.len() < ctx.max_block {
+                    ctx.tmp_out = vec![0u8; ctx.max_block];
+                }
+                ctx.tmp_in_size = 0;
+                ctx.tmp_in_target = 0;
+                ctx.tmp_out_start = 0;
+                ctx.tmp_out_size = 0;
+                ctx.stage = DStage::GetBlockHeader;
+            }
+
+            DStage::GetBlockHeader => {
+                if src.len() - sp >= LZ4F_BH_SIZE {
+                    let block_header = read_le32(&src[sp..]);
+                    sp += LZ4F_BH_SIZE;
+                    if let Some(h) = decode_frame_block_header(
+                        ctx,
+                        block_header,
+                        dp == dst.len(),
+                        sp == src.len(),
+                    )? {
+                        hint = h;
+                        break;
+                    }
+                } else {
+                    ctx.tmp_in_size = 0;
+                    ctx.stage = DStage::StoreBlockHeader;
+                }
+            }
+
+            DStage::StoreBlockHeader => {
+                let n = cmp::min(LZ4F_BH_SIZE - ctx.tmp_in_size, src.len() - sp);
+                ctx.tmp_in[ctx.tmp_in_size..ctx.tmp_in_size + n].copy_from_slice(&src[sp..sp + n]);
+                sp += n;
+                ctx.tmp_in_size += n;
+                if ctx.tmp_in_size < LZ4F_BH_SIZE {
+                    hint = LZ4F_BH_SIZE - ctx.tmp_in_size;
+                    break;
+                }
+                let block_header = read_le32(&ctx.tmp_in);
+                if let Some(h) =
+                    decode_frame_block_header(ctx, block_header, dp == dst.len(), sp == src.len())?
+                {
+                    hint = h;
+                    break;
+                }
+            }
+
+            DStage::CopyDirect => {
+                let n = cmp::min(ctx.tmp_in_target, cmp::min(src.len() - sp, dst.len() - dp));
+                if n > 0 {
+                    let chunk = &src[sp..sp + n];
+                    dst[dp..dp + n].copy_from_slice(chunk);
+                    if !ctx.skip_checksums {
+                        if ctx.block_checksum {
+                            ctx.block_hasher.update(chunk);
+                        }
+                        if ctx.content_checksum {
+                            ctx.content_hasher.update(chunk);
+                        }
+                    }
+                    if ctx.content_size != 0 {
+                        ctx.frame_remaining = ctx.frame_remaining.wrapping_sub(n as u64);
+                    }
+                    if !ctx.block_independent {
+                        append_decode_history(&mut ctx.dictionary, chunk);
+                    }
+                    sp += n;
+                    dp += n;
+                }
+                if n == ctx.tmp_in_target {
+                    if ctx.block_checksum {
+                        ctx.tmp_in_size = 0;
+                        ctx.stage = DStage::GetBlockChecksum;
+                    } else {
+                        ctx.stage = DStage::GetBlockHeader;
+                    }
+                    continue;
+                }
+                ctx.tmp_in_target -= n;
+                hint = ctx.tmp_in_target
+                    + if ctx.block_checksum { LZ4F_BF_SIZE } else { 0 }
+                    + LZ4F_BH_SIZE;
+                break;
+            }
+
+            DStage::GetBlockChecksum => {
+                let read_crc;
+                if src.len() - sp >= 4 && ctx.tmp_in_size == 0 {
+                    read_crc = read_le32(&src[sp..]);
+                    sp += 4;
+                } else {
+                    let n = cmp::min(4 - ctx.tmp_in_size, src.len() - sp);
+                    ctx.header[ctx.tmp_in_size..ctx.tmp_in_size + n]
+                        .copy_from_slice(&src[sp..sp + n]);
+                    ctx.tmp_in_size += n;
+                    sp += n;
+                    if ctx.tmp_in_size < 4 {
+                        break;
+                    }
+                    read_crc = read_le32(&ctx.header);
+                }
+                if !ctx.skip_checksums && read_crc != ctx.block_hasher.digest() {
+                    return Err(ERROR_BLOCK_CHECKSUM_INVALID);
+                }
+                ctx.stage = DStage::GetBlockHeader;
+            }
+
+            DStage::GetCBlock => {
+                if src.len() - sp < ctx.tmp_in_target {
+                    ctx.tmp_in_size = 0;
+                    ctx.stage = DStage::StoreCBlock;
+                    continue;
+                }
+                let block = &src[sp..sp + ctx.tmp_in_target];
+                sp += ctx.tmp_in_target;
+                dp += decode_frame_cblock(ctx, block, &mut dst[dp..])?;
+            }
+
+            DStage::StoreCBlock => {
+                let n = cmp::min(ctx.tmp_in_target - ctx.tmp_in_size, src.len() - sp);
+                ctx.tmp_in[ctx.tmp_in_size..ctx.tmp_in_size + n].copy_from_slice(&src[sp..sp + n]);
+                ctx.tmp_in_size += n;
+                sp += n;
+                if ctx.tmp_in_size < ctx.tmp_in_target {
+                    hint = (ctx.tmp_in_target - ctx.tmp_in_size)
+                        + if ctx.block_checksum { LZ4F_BF_SIZE } else { 0 }
+                        + LZ4F_BH_SIZE;
+                    break;
+                }
+                let tmp_in = std::mem::take(&mut ctx.tmp_in);
+                let target = ctx.tmp_in_target;
+                let result = decode_frame_cblock(ctx, &tmp_in[..target], &mut dst[dp..]);
+                ctx.tmp_in = tmp_in;
+                dp += result?;
+            }
+
+            DStage::FlushOut => {
+                let n = cmp::min(ctx.tmp_out_size - ctx.tmp_out_start, dst.len() - dp);
+                dst[dp..dp + n]
+                    .copy_from_slice(&ctx.tmp_out[ctx.tmp_out_start..ctx.tmp_out_start + n]);
+                ctx.tmp_out_start += n;
+                dp += n;
+                if ctx.tmp_out_start == ctx.tmp_out_size {
+                    ctx.stage = DStage::GetBlockHeader;
+                    continue;
+                }
+                hint = LZ4F_BH_SIZE;
+                break;
+            }
+
+            DStage::GetSuffix => {
+                if ctx.frame_remaining != 0 {
+                    return Err(ERROR_FRAME_SIZE_WRONG);
+                }
+                if !ctx.content_checksum {
+                    hint = 0;
+                    reset_decompression_ctx(ctx);
+                    break;
+                }
+                if src.len() - sp < 4 {
+                    ctx.tmp_in_size = 0;
+                    ctx.stage = DStage::StoreSuffix;
+                    continue;
+                }
+                let read_crc = read_le32(&src[sp..]);
+                sp += 4;
+                if !ctx.skip_checksums && read_crc != ctx.content_hasher.digest() {
+                    return Err(ERROR_CHECKSUM_INVALID);
+                }
+                hint = 0;
+                reset_decompression_ctx(ctx);
+                break;
+            }
+
+            DStage::StoreSuffix => {
+                let n = cmp::min(4 - ctx.tmp_in_size, src.len() - sp);
+                ctx.tmp_in[ctx.tmp_in_size..ctx.tmp_in_size + n].copy_from_slice(&src[sp..sp + n]);
+                sp += n;
+                ctx.tmp_in_size += n;
+                if ctx.tmp_in_size < 4 {
+                    hint = 4 - ctx.tmp_in_size;
+                    break;
+                }
+                let read_crc = read_le32(&ctx.tmp_in);
+                if !ctx.skip_checksums && read_crc != ctx.content_hasher.digest() {
+                    return Err(ERROR_CHECKSUM_INVALID);
+                }
+                hint = 0;
+                reset_decompression_ctx(ctx);
+                break;
+            }
+
+            DStage::GetSFrameSize => {
+                if src.len() - sp >= 4 {
+                    let size = read_le32(&src[sp..]);
+                    sp += 4;
+                    ctx.content_size = u64::from(size);
+                    ctx.tmp_in_target = size as usize;
+                    ctx.stage = DStage::SkipSkippable;
+                } else {
+                    ctx.tmp_in_size = 4;
+                    ctx.tmp_in_target = 8;
+                    ctx.stage = DStage::StoreSFrameSize;
+                }
+            }
+
+            DStage::StoreSFrameSize => {
+                let n = cmp::min(ctx.tmp_in_target - ctx.tmp_in_size, src.len() - sp);
+                ctx.header[ctx.tmp_in_size..ctx.tmp_in_size + n].copy_from_slice(&src[sp..sp + n]);
+                sp += n;
+                ctx.tmp_in_size += n;
+                if ctx.tmp_in_size < ctx.tmp_in_target {
+                    hint = ctx.tmp_in_target - ctx.tmp_in_size;
+                    break;
+                }
+                let size = read_le32(&ctx.header[4..]);
+                ctx.content_size = u64::from(size);
+                ctx.tmp_in_target = size as usize;
+                ctx.stage = DStage::SkipSkippable;
+            }
+
+            DStage::SkipSkippable => {
+                let n = cmp::min(ctx.tmp_in_target, src.len() - sp);
+                sp += n;
+                ctx.tmp_in_target -= n;
+                hint = ctx.tmp_in_target;
+                if hint == 0 {
+                    reset_decompression_ctx(ctx);
+                }
+                break;
+            }
+        }
+    }
+    Ok((sp, dp, hint))
+}
+
+/// Reconstruct an `LZ4F_frameInfo_t` from the decompression context, for
+/// callers of `LZ4F_getFrameInfo` (upstream copies `dctx->frameInfo`).
+fn frame_info_from_decompression_ctx(ctx: &DecompressionCtx) -> LZ4FFrameInfo {
+    LZ4FFrameInfo {
+        block_size_id: match ctx.block_size_id {
+            4 => BlockSize::Max64KB,
+            5 => BlockSize::Max256KB,
+            6 => BlockSize::Max1MB,
+            7 => BlockSize::Max4MB,
+            _ => BlockSize::Default,
+        },
+        block_mode: if ctx.block_independent {
+            BlockMode::Independent
         } else {
-            4 + block_len + if ctx.block_checksum { 4 } else { 0 }
-        };
-        cmp::max(needed.saturating_sub(available), 1)
-    } else {
-        1
-    }
-}
-
-fn decompression_free_status(ctx: &DecompressionCtx) -> usize {
-    if ctx.done || (!ctx.parsed_header && ctx.input.is_empty() && pending_is_empty(ctx)) {
-        return 0;
-    }
-    if !ctx.parsed_header {
-        return if ctx.input.is_empty() { 0 } else { 1 };
-    }
-    if !pending_is_empty(ctx) {
-        return 9;
-    }
-    if ctx.raw_block_remaining > 0 {
-        return 5;
-    }
-    3
-}
-
-/// Map the 4..=7 BD-byte block-size id to its `BlockSize` enum variant.
-/// Unknown ids fall back to `Max64KB` to match upstream's permissive default.
-fn block_size_enum(id: u8) -> BlockSize {
-    match id {
-        5 => BlockSize::Max256KB,
-        6 => BlockSize::Max1MB,
-        7 => BlockSize::Max4MB,
-        _ => BlockSize::Max64KB,
+            BlockMode::Linked
+        },
+        content_checksum_flag: if ctx.content_checksum {
+            ContentChecksum::ChecksumEnabled
+        } else {
+            ContentChecksum::NoChecksum
+        },
+        frame_type: if ctx.skippable {
+            FrameType::SkippableFrame
+        } else {
+            FrameType::Frame
+        },
+        content_size: ctx.content_size,
+        dict_id: ctx.dict_id,
+        block_checksum_flag: if ctx.block_checksum {
+            BlockChecksum::BlockChecksumEnabled
+        } else {
+            BlockChecksum::NoBlockChecksum
+        },
     }
 }
 
@@ -7501,7 +7987,7 @@ fn xxhash32(input: &[u8], seed: u32) -> u32 {
 
 #[derive(Clone, Copy, Debug)]
 struct XxHash32 {
-    total: usize,
+    total: u64,
     seed: u32,
     v1: u32,
     v2: u32,
@@ -7526,7 +8012,7 @@ impl XxHash32 {
     }
 
     fn update(&mut self, mut input: &[u8]) {
-        self.total += input.len();
+        self.total += input.len() as u64;
         if self.mem_len + input.len() < 16 {
             self.mem[self.mem_len..self.mem_len + input.len()].copy_from_slice(input);
             self.mem_len += input.len();
@@ -7624,6 +8110,7 @@ fn read_u32(input: &[u8]) -> u32 {
 ///
 /// Mirrors upstream `LZ4_read16` / `LZ4_readLE16` (lz4.c:379).
 #[inline]
+#[allow(dead_code)]
 fn read_u16(input: &[u8]) -> u16 {
     unsafe { ptr::read_unaligned(input.as_ptr() as *const u16).to_le() }
 }
@@ -7787,6 +8274,213 @@ mod tests {
     }
 
     #[test]
+    fn fast_contiguous_blocks_catch_up_into_prefix() {
+        unsafe {
+            let input = [b'a'; 200];
+            let mut out = [0u8; 128];
+            let stream = LZ4_createStream();
+            for (chunk, expected) in input
+                .chunks(100)
+                .zip(["1f6101004b506161616161", "0f01004c506161616161"])
+            {
+                let n = LZ4_compress_fast_continue(
+                    stream,
+                    chunk.as_ptr().cast(),
+                    out.as_mut_ptr().cast(),
+                    100,
+                    128,
+                    1,
+                );
+                assert!(n > 0);
+                assert_eq!(&out[..n as usize], decode_hex(expected));
+            }
+            let mut saved = [0u8; 200];
+            assert_eq!(LZ4_saveDict(stream, saved.as_mut_ptr().cast(), 200), 200);
+            assert_eq!(saved, input);
+            LZ4_freeStream(stream);
+        }
+    }
+
+    #[test]
+    fn fast_attachment_and_detachment_preserve_working_history() {
+        unsafe {
+            let input = [b'a'; 128];
+            let dict = [b'd'; 128];
+            let mut out = [0u8; 256];
+            let dictionary = LZ4_createStream();
+            LZ4_loadDict(dictionary, dict.as_ptr().cast(), 128);
+            for mode in 0..3 {
+                let stream = LZ4_createStream();
+                LZ4_attach_dictionary(stream, dictionary);
+                assert_eq!(LZ4_saveDict(stream, out.as_mut_ptr().cast(), 128), 0);
+                LZ4_attach_dictionary(stream, ptr::null());
+                assert!(
+                    LZ4_compress_fast_continue(
+                        stream,
+                        input.as_ptr().cast(),
+                        out.as_mut_ptr().cast(),
+                        64,
+                        256,
+                        1
+                    ) > 0
+                );
+                if mode != 0 {
+                    LZ4_attach_dictionary(stream, dictionary);
+                }
+                if mode != 2 {
+                    LZ4_attach_dictionary(stream, ptr::null());
+                }
+                let n = LZ4_compress_fast_continue(
+                    stream,
+                    input[64..].as_ptr().cast(),
+                    out.as_mut_ptr().cast(),
+                    64,
+                    256,
+                    1,
+                );
+                assert_eq!(n, 10);
+                assert_eq!(&out[..10], decode_hex("0f010028506161616161"));
+                LZ4_freeStream(stream);
+            }
+            LZ4_freeStream(dictionary);
+        }
+    }
+
+    #[test]
+    fn mid_contiguous_blocks_reuse_previous_probes() {
+        unsafe {
+            let input = [b'a'; 78];
+            let stream = LZ4_createStreamHC();
+            for fill in [false, true] {
+                LZ4_resetStreamHC_fast(stream, 2);
+                for (chunk, expected) in input.chunks(26).zip([
+                    "1f61010001506161616161",
+                    "0f170002506161616161",
+                    "0f180002506161616161",
+                ]) {
+                    let mut out = [0u8; 64];
+                    let mut size = 26;
+                    let n = if fill {
+                        LZ4_compress_HC_continue_destSize(
+                            stream,
+                            chunk.as_ptr().cast(),
+                            out.as_mut_ptr().cast(),
+                            &mut size,
+                            13,
+                        )
+                    } else {
+                        LZ4_compress_HC_continue(
+                            stream,
+                            chunk.as_ptr().cast(),
+                            out.as_mut_ptr().cast(),
+                            size,
+                            64,
+                        )
+                    };
+                    assert_eq!(size, 26);
+                    assert!(n > 0);
+                    assert_eq!(&out[..n as usize], decode_hex(expected));
+                }
+            }
+            LZ4_freeStreamHC(stream);
+        }
+    }
+
+    #[test]
+    fn frame_context_size_counts_buffered_input_and_tables() {
+        unsafe {
+            let mut ctx = LZ4FCompressionContext(ptr::null_mut());
+            assert_eq!(LZ4F_cctx_size(ctx), 0);
+            LZ4F_createCompressionContext(&mut ctx, LZ4F_VERSION);
+            let initial = LZ4F_cctx_size(ctx);
+            let input = vec![0u8; 32768];
+            let mut out = vec![0u8; 65560];
+            for level in [1, 2] {
+                let mut prefs = hc_frame_fixture_prefs(level);
+                prefs.frame_info.block_mode = BlockMode::Linked;
+                prefs.auto_flush = 0;
+                assert_eq!(
+                    LZ4F_compressBegin(ctx, out.as_mut_ptr(), out.len(), &prefs),
+                    7
+                );
+                assert_eq!(
+                    LZ4F_compressUpdate(
+                        ctx,
+                        out.as_mut_ptr(),
+                        out.len(),
+                        input.as_ptr(),
+                        input.len(),
+                        ptr::null()
+                    ),
+                    0
+                );
+                assert!(LZ4F_cctx_size(ctx) >= initial + input.len());
+                assert_eq!(
+                    LZ4F_isError(LZ4F_flush(ctx, out.as_mut_ptr(), out.len(), ptr::null())),
+                    0
+                );
+                let table_size = if level == 1 {
+                    std::mem::size_of::<EncodeStreamCtx>()
+                } else {
+                    std::mem::size_of::<MidTables>()
+                };
+                assert!(LZ4F_cctx_size(ctx) >= initial + table_size);
+            }
+            LZ4F_freeCompressionContext(ctx);
+        }
+    }
+
+    #[test]
+    fn hc_dest_size_matches_upstream_at_length_extensions() {
+        unsafe {
+            let stream = LZ4_createStreamHC();
+            let input = [b'a'; 4096];
+            for level in [2, 7, 12] {
+                for (cap, consumed, expected) in [
+                    (9, 8, "806161616161616161"),
+                    (10, 24, "1e610100506161616161"),
+                    (11, 279, "1f610100fe506161616161"),
+                    (12, 534, "1f610100fffe506161616161"),
+                ] {
+                    let mut out = [0u8; 12];
+                    let mut size = input.len() as c_int;
+                    let n = LZ4_compress_HC_destSize(
+                        stream.cast(),
+                        input.as_ptr().cast(),
+                        out.as_mut_ptr().cast(),
+                        &mut size,
+                        cap,
+                        level,
+                    );
+                    assert_eq!((n, size), (cap, consumed), "level {level}");
+                    assert_eq!(&out[..n as usize], decode_hex(expected));
+                }
+            }
+            LZ4_freeStreamHC(stream);
+        }
+    }
+
+    #[test]
+    fn frame_bounds_and_short_header_match_upstream() {
+        unsafe {
+            assert_eq!(LZ4F_compressBound(0, ptr::null()), 65551);
+            assert_eq!(LZ4F_compressFrameBound(0, ptr::null()), 23);
+            let mut ctx = LZ4FCompressionContext(ptr::null_mut());
+            assert_eq!(LZ4F_createCompressionContext(&mut ctx, LZ4F_VERSION), 0);
+            let mut out = [0u8; 19];
+            assert_eq!(
+                LZ4F_compressBegin(ctx, out.as_mut_ptr(), 18, ptr::null()),
+                ERROR_DST_TOO_SMALL
+            );
+            assert_eq!(
+                LZ4F_compressBegin(ctx, out.as_mut_ptr(), 19, ptr::null()),
+                7
+            );
+            LZ4F_freeCompressionContext(ctx);
+        }
+    }
+
+    #[test]
     fn frame_compression_state_errors_match_upstream() {
         unsafe {
             let mut cctx = LZ4FCompressionContext(ptr::null_mut());
@@ -7818,11 +8512,11 @@ mod tests {
             );
             assert_eq!(
                 LZ4F_flush(cctx, output.as_mut_ptr(), output.len(), ptr::null()),
-                ERROR_COMPRESSION_STATE_UNINITIALIZED
+                0
             );
             assert_eq!(
                 LZ4F_compressEnd(cctx, output.as_mut_ptr(), output.len(), ptr::null()),
-                ERROR_COMPRESSION_STATE_UNINITIALIZED
+                4
             );
 
             let header_len =
@@ -7839,7 +8533,7 @@ mod tests {
             );
             assert_eq!(
                 LZ4F_compressEnd(cctx, output.as_mut_ptr(), output.len(), ptr::null()),
-                ERROR_COMPRESSION_STATE_UNINITIALIZED
+                4
             );
             LZ4F_freeCompressionContext(cctx);
         }
@@ -7907,6 +8601,87 @@ mod tests {
                 ),
                 0
             );
+        }
+    }
+
+    #[test]
+    fn block_compressors_accept_null_for_empty_input() {
+        unsafe {
+            let fast = LZ4_createStream();
+            let hc = LZ4_createStreamHC();
+            let mut size = 0;
+            let mut byte = 0xffu8;
+            let dst = ptr::addr_of_mut!(byte).cast();
+            macro_rules! empty_block {
+                ($call:expr) => {{
+                    byte = 0xff;
+                    assert_eq!($call, 1, stringify!($call));
+                    assert_eq!(byte, 0);
+                    assert_eq!(size, 0);
+                }};
+            }
+            empty_block!(LZ4_compress_destSize(ptr::null(), dst, &mut size, 1));
+            empty_block!(LZ4_compress_destSize_extState(
+                fast.cast(),
+                ptr::null(),
+                dst,
+                &mut size,
+                1,
+                1
+            ));
+            empty_block!(LZ4_compress_fast_continue(fast, ptr::null(), dst, 0, 1, 1));
+            empty_block!(LZ4_compress_HC(ptr::null(), dst, 0, 1, 9));
+            empty_block!(LZ4_compress_HC_destSize(
+                hc.cast(),
+                ptr::null(),
+                dst,
+                &mut size,
+                1,
+                9
+            ));
+            empty_block!(LZ4_compress_HC_continue(hc, ptr::null(), dst, 0, 1));
+            empty_block!(LZ4_compress_HC_continue_destSize(
+                hc,
+                ptr::null(),
+                dst,
+                &mut size,
+                1
+            ));
+            size = 1;
+            assert_eq!(LZ4_compress_destSize(ptr::null(), dst, &mut size, 1), 0);
+            assert_eq!(
+                LZ4_compress_HC_continue_destSize(hc, ptr::null(), dst, &mut size, 1),
+                0
+            );
+            LZ4_freeStream(fast);
+            LZ4_freeStreamHC(hc);
+        }
+    }
+
+    #[test]
+    fn dest_size_ext_state_clears_previous_dictionary() {
+        unsafe {
+            let stream = LZ4_createStream();
+            let dict = [b'a'; 128];
+            let mut out = [0u8; 128];
+            for capacity in [16, 128] {
+                assert_eq!(LZ4_loadDict(stream, dict.as_ptr().cast(), 128), 128);
+                let mut size = 64;
+                assert_eq!(
+                    LZ4_compress_destSize_extState(
+                        stream.cast(),
+                        dict.as_ptr().cast(),
+                        out.as_mut_ptr().cast(),
+                        &mut size,
+                        capacity,
+                        1
+                    ),
+                    11
+                );
+                assert_eq!(size, 64);
+                assert_eq!(LZ4_saveDict(stream, out.as_mut_ptr().cast(), 128), 0);
+            }
+            LZ4_freeStream(stream);
         }
     }
 
@@ -8060,7 +8835,7 @@ mod tests {
     #[test]
     fn fast_stream_compression_references_loaded_dictionary() {
         unsafe {
-            let dict = b"abcdefghijklmnop";
+            let dict = b"abcdefghijklmnop".to_vec();
             let input = b"abcdefghijklmnop";
             let stream = LZ4_createStream();
             assert!(!stream.is_null());
@@ -8364,7 +9139,7 @@ mod tests {
     }
 
     #[test]
-    fn hc_favor_decompression_speed_skips_tiny_offsets() {
+    fn hc_favor_decompression_speed_matches_upstream_repeated_bytes() {
         unsafe {
             let input = vec![b'a'; 4096];
             let bound = LZ4_compressBound(input.len() as c_int);
@@ -8395,7 +9170,8 @@ mod tests {
             );
             assert!(favored_len > 0);
             assert!(favored_len >= normal_len);
-            assert!(!block_has_offset_below(&favored[..favored_len as usize], 8));
+            // Upstream still finds a distance-two match via its pattern search.
+            assert_eq!(&favored[..5], &[0x2f, b'a', b'a', 2, 0]);
 
             LZ4_resetStreamHC(stream, 10);
             let mut reset = vec![0u8; bound as usize];
@@ -8598,7 +9374,7 @@ mod tests {
                 output.len() as c_int,
             )
         };
-        assert_eq!(output_len, -1);
+        assert_eq!(output_len, -2);
 
         let dict_compressed = [0x02u8, 0x03, 0x00];
         let dict = b"abc";
@@ -8613,7 +9389,7 @@ mod tests {
                 dict.len() as c_int,
             )
         };
-        assert_eq!(dict_output_len, -1);
+        assert_eq!(dict_output_len, -2);
     }
 
     #[test]
@@ -8635,7 +9411,7 @@ mod tests {
         assert_eq!(output_len, output.len() as c_int);
         assert_eq!(&output, b"abcde");
 
-        let dict_compressed = [0x02u8, 0x03, 0x00];
+        let dict_compressed = [0x02u8, 0x03, 0x00, 0x50, 1, 2, 3, 4, 5];
         let dict = b"abc";
         let mut dict_output = vec![0u8; 4];
         let dict_output_len = unsafe {
@@ -8708,6 +9484,54 @@ mod tests {
             )
         };
         assert_eq!(len, 0);
+    }
+
+    #[test]
+    fn xxh32_keeps_long_input_state_across_four_gib() {
+        // Reference digest from xxhash.c with total_len_32=0xfffffff0 and large_len=1.
+        let mut hash = XxHash32::new(0);
+        hash.total = u32::MAX as u64 - 15;
+        hash.update(&[0; 16]);
+        assert_eq!(hash.digest(), 0x66da98cd);
+    }
+
+    #[test]
+    fn streaming_decode_keeps_only_the_previous_prefix_on_buffer_switch() {
+        unsafe {
+            for second in [8, 50] {
+                let stream = LZ4_createStreamDecode();
+                let mut out = [0u8; 128];
+                let mut decode = |offset: usize, block: &[u8]| {
+                    LZ4_decompress_safe_continue(
+                        stream,
+                        block.as_ptr().cast(),
+                        out.as_mut_ptr().add(offset).cast(),
+                        block.len() as c_int,
+                        16,
+                    )
+                };
+                assert_eq!(decode(0, b"\x80abcdefgh"), 8);
+                assert_eq!(
+                    LZ4_decompress_safe_continue(
+                        stream,
+                        b"\0".as_ptr().cast(),
+                        ptr::null_mut(),
+                        1,
+                        0
+                    ),
+                    0
+                );
+                assert_eq!(decode(second, b"\x80ijklmnop"), 8);
+                let n = decode(100, b"\x03\x10\x00\x50uvwxy");
+                if second == 8 {
+                    assert_eq!(n, 12);
+                    assert_eq!(&out[100..112], b"abcdefguvwxy");
+                } else {
+                    assert_eq!(n, -4);
+                }
+                LZ4_freeStreamDecode(stream);
+            }
+        }
     }
 
     #[test]
@@ -9209,7 +10033,7 @@ mod tests {
             let mut src_size = header_len;
             assert_eq!(
                 LZ4F_getFrameInfo(dctx, &mut info, encoded.as_ptr(), &mut src_size),
-                0
+                LZ4F_BH_SIZE
             );
             assert_eq!(src_size, header_len);
             assert_eq!(info.dict_id, 0x1234_abcd);
@@ -9377,7 +10201,7 @@ mod tests {
             let mut consumed = encoded.len();
             assert_eq!(
                 LZ4F_getFrameInfo(dctx, &mut info, encoded.as_ptr(), &mut consumed),
-                0
+                LZ4F_BH_SIZE
             );
             assert_eq!(consumed, 15);
 
@@ -9629,10 +10453,10 @@ mod tests {
             let mut info_src_size = skippable.len();
             assert_eq!(
                 LZ4F_getFrameInfo(dctx_info, &mut info, skippable.as_ptr(), &mut info_src_size),
-                0
+                LZ4F_BH_SIZE
             );
             assert!(matches!(info.frame_type, FrameType::SkippableFrame));
-            assert_eq!(info_src_size, skippable.len());
+            assert_eq!(info_src_size, 4);
             LZ4F_freeDecompressionContext(dctx_info);
 
             let mut dctx = LZ4FDecompressionContext(ptr::null_mut());
@@ -9699,7 +10523,7 @@ mod tests {
             let mut consumed = encoded.len();
             assert_eq!(
                 LZ4F_getFrameInfo(dctx, &mut info, encoded.as_ptr(), &mut consumed),
-                0
+                LZ4F_BH_SIZE
             );
             assert_eq!(consumed, 19);
             assert!(matches!(info.frame_type, FrameType::Frame));
@@ -9786,7 +10610,7 @@ mod tests {
             let mut consumed = encoded.len();
             assert_eq!(
                 LZ4F_getFrameInfo(dctx, &mut info, encoded.as_ptr(), &mut consumed),
-                0
+                LZ4F_BH_SIZE
             );
             assert_eq!(consumed, 19);
             assert!(matches!(info.block_mode, BlockMode::Linked));
@@ -9852,7 +10676,7 @@ mod tests {
             let mut consumed = encoded.len();
             assert_eq!(
                 LZ4F_getFrameInfo(dctx, &mut info, encoded.as_ptr(), &mut consumed),
-                0
+                LZ4F_BH_SIZE
             );
             assert_eq!(consumed, 19);
             assert!(matches!(info.block_size_id, BlockSize::Max64KB));
@@ -10163,7 +10987,7 @@ mod tests {
                 reserved: [0; 3],
             };
             let input = vec![0x5au8; 128 * 1024];
-            let mut output = vec![0u8; 16];
+            let mut output = vec![0u8; 19];
             assert_eq!(
                 LZ4F_compressBegin(cctx, output.as_mut_ptr(), output.len(), &prefs),
                 7
@@ -10374,7 +11198,7 @@ mod tests {
             let mut src_size = encoded.len();
             assert_eq!(
                 LZ4F_getFrameInfo(dctx, &mut info, encoded.as_ptr(), &mut src_size),
-                0
+                LZ4F_BH_SIZE
             );
             assert_eq!(info.content_size, input.len() as u64);
             LZ4F_freeDecompressionContext(dctx);
@@ -10423,7 +11247,7 @@ mod tests {
             let mut header_size = pos;
             assert_eq!(
                 LZ4F_getFrameInfo(dctx_info, &mut info, encoded.as_ptr(), &mut header_size),
-                0
+                LZ4F_BH_SIZE
             );
             assert!(matches!(info.block_mode, BlockMode::Linked));
             LZ4F_freeDecompressionContext(dctx_info);
@@ -10538,13 +11362,27 @@ mod tests {
                     & 0x7FFF_FFFF) as usize;
             bad_block[header_len + 4 + block_len] ^= 0x80;
             assert_corrupt_frame_fails("block checksum", &bad_block, input.len());
-            assert_corrupt_frame_decodes_with_skip_checksums("block checksum", &bad_block, &input);
-            assert_corrupt_frame_decodes_with_sticky_skip_checksums(
-                "block checksum",
-                &bad_block,
-                &input,
-                header_len,
+            // Upstream always verifies the checksum of a compressed block.
+            let mut dctx = LZ4FDecompressionContext(ptr::null_mut());
+            assert_eq!(LZ4F_createDecompressionContext(&mut dctx, LZ4F_VERSION), 0);
+            let options = LZ4FDecompressOptions {
+                stable_dst: 0,
+                skipChecksums: 1,
+                reserved: [0; 2],
+            };
+            let mut output = vec![0; input.len()];
+            assert_eq!(
+                LZ4F_decompress(
+                    dctx,
+                    output.as_mut_ptr(),
+                    &mut output.len(),
+                    bad_block.as_ptr(),
+                    &mut bad_block.len(),
+                    &options
+                ),
+                ERROR_BLOCK_CHECKSUM_INVALID
             );
+            LZ4F_freeDecompressionContext(dctx);
 
             let mut bad_content = encoded;
             let last = bad_content.len() - 1;
@@ -10591,7 +11429,7 @@ mod tests {
             let mut header_size = frame.len();
             assert_eq!(
                 LZ4F_getFrameInfo(dctx, &mut info, frame.as_ptr(), &mut header_size),
-                0
+                LZ4F_BH_SIZE
             );
 
             let payload = &frame[header_size..];
@@ -10787,7 +11625,7 @@ mod tests {
                     frame.extend_from_slice(b"abc");
                     frame
                 },
-                4,
+                1,
                 3,
             );
 
@@ -11339,6 +12177,9 @@ mod tests {
             let dict = include_bytes!("../tests/fixtures/blosc2_rust_source_lz4_dict_case7.dict");
             let half = input.len() / 2;
             let (b1, b2) = input.split_at(half);
+            // The upstream fixture generator uses two separate allocations.
+            let b1 = b1.to_vec();
+            let b2 = b2.to_vec();
 
             let cases: [(&[u8], &[u8], &[u8]); 2] = [
                 (
@@ -11433,7 +12274,7 @@ mod tests {
     }
 
     #[test]
-    fn frame_levels_one_and_two_use_fast_path() {
+    fn frame_level_two_switches_to_mid_compression() {
         unsafe {
             let input = patterned_hc_input(32 * 1024);
             let mut expected = Vec::new();
@@ -11451,6 +12292,8 @@ mod tests {
                 encoded.truncate(encoded_len);
                 if level == 0 {
                     expected = encoded;
+                } else if level == 2 {
+                    assert_ne!(encoded, expected);
                 } else {
                     assert_eq!(encoded, expected, "level {level}");
                 }
@@ -11797,7 +12640,7 @@ mod tests {
     #[test]
     fn hc_stream_compression_references_loaded_dictionary() {
         unsafe {
-            let dict = b"abcdefghijklmnop";
+            let dict = b"abcdefghijklmnop".to_vec();
             let input = b"abcdefghijklmnop";
             let stream = LZ4_createStreamHC();
             assert!(!stream.is_null());

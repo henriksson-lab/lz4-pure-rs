@@ -42,6 +42,10 @@ APIs on top of a pure Rust translation. It also exposes the C-shaped `sys`
 surface used by those APIs, including block compression/decompression, streaming
 state APIs, frame APIs, and LZ4HC entry points.
 
+The Rust streaming compressors own copies of their history. Callers providing
+state buffers must use this build's `LZ4_sizeofState()` or `LZ4_sizeofStateHC()`
+and 8-byte alignment. The sizes differ from the C structs in upstream headers.
+
 ## CLI
 
 The optional `cli` feature builds a single `lz4` binary using `clap`:
@@ -58,6 +62,10 @@ paths. The test suite includes byte fixtures generated from upstream C for fast
 compression, dictionary compression, frame compression, and HC compression, plus
 negative frame tests for malformed headers, checksums, content-size mismatches,
 oversized block headers, linked blocks, and skippable frames.
+
+With the reference snapshot in `upstream/lz4`, run
+`tools/check_frame_compression.sh` on Linux to compare frame lengths, output
+hashes, bounds, errors, and streaming block bytes from the C and Rust implementations.
 
 `tools/lz4_perf_check.sh` compares the release CLI against the installed system
 `lz4` on generated random, zero-filled, source-like, JSON/log-like, FASTA-like,

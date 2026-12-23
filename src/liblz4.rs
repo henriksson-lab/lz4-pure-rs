@@ -20,7 +20,7 @@ pub struct LZ4Error(String);
 
 impl Display for LZ4Error {
     fn fmt(&self, f: &mut Formatter) -> Result<(), ::std::fmt::Error> {
-        write!(f, "LZ4 error: {}", &self.0)
+        write!(f, "LZ4 error: {}", self.0)
     }
 }
 

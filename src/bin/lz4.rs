@@ -8,8 +8,8 @@
 //! compression.
 //!
 //! Frame preferences match the upstream `lz4` CLI defaults (and therefore
-//! diverge from this crate's library defaults): 4 MiB blocks for inputs
-//! larger than 64 KiB (64 KiB blocks otherwise), independent blocks,
+//! diverge from this crate's library defaults). The CLI chooses the smallest
+//! block size that fits the input, up to 4 MiB. It uses independent blocks,
 //! content checksum enabled, block checksum disabled, no content-size
 //! field, and a level-to-mode remap where levels `0`, `1`, `2` use fast
 //! mode and level `3+` uses HC. See `CLAUDE.md` and
@@ -54,7 +54,7 @@ struct Cli {
     #[arg(short = 'f', long = "force")]
     force: bool,
 
-    /// Compression level, 0-12. Levels 10-12 use high compression.
+    /// Compression level, 0-12. Levels 3-12 use high compression.
     #[arg(short = 'l', long = "level", default_value_t = 0)]
     level: u32,
 
@@ -91,13 +91,17 @@ fn run(cli: Cli) -> io::Result<()> {
     let mode = mode(&cli);
     let input = cli.input.as_deref();
     let output = output_path(&cli, mode)?;
+    if let (Some(input), Some(output)) = (input, output.as_deref()) {
+        if same_file(input, output) {
+            return Err(invalid_input("input and output refer to the same file"));
+        }
+    }
 
     match mode {
         Mode::Compress => {
             let mut reader = open_input(input)?;
-            let writer = create_output(output.as_deref(), cli.force)?;
-            let input_size = regular_file_size(input);
-            compress(&mut reader, writer, cli.level, input_size)
+            let mut writer = create_output(output.as_deref(), cli.force)?;
+            compress(&mut reader, &mut writer, cli.level)
         }
         Mode::Decompress if cli.test => {
             let mut reader = open_input(input)?;
@@ -166,16 +170,36 @@ fn output_path(cli: &Cli, mode: Mode) -> io::Result<Option<PathBuf>> {
 /// decompression output name, or returns an error if the input does not
 /// end in `.lz4`.
 fn strip_lz4_suffix(input: &Path) -> io::Result<PathBuf> {
-    let name = input.as_os_str().to_string_lossy();
-    let Some(stripped) = name.strip_suffix(".lz4") else {
+    if input.extension() != Some(OsStr::new("lz4")) {
         return Err(invalid_input(
             "cannot infer output name for decompression; pass an output path",
         ));
-    };
-    if stripped.is_empty() {
-        return Err(invalid_input("invalid .lz4 input name"));
     }
-    Ok(PathBuf::from(stripped))
+    Ok(input.with_extension(""))
+}
+
+/// Returns `true` when `input` and `output` name the same existing file, so
+/// opening the output (which truncates with `-f`) would destroy the input.
+fn same_file(input: &Path, output: &Path) -> bool {
+    if input == Path::new("-") {
+        return false;
+    }
+    let (Ok(a), Ok(b)) = (std::fs::metadata(input), std::fs::metadata(output)) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        match (std::fs::canonicalize(input), std::fs::canonicalize(output)) {
+            (Ok(x), Ok(y)) => x == y,
+            _ => false,
+        }
+    }
 }
 
 /// Opens the input as a buffered reader, falling back to stdin when the
@@ -206,59 +230,44 @@ fn create_output(path: Option<&Path>, force: bool) -> io::Result<Box<dyn Write>>
     }
 }
 
-/// Returns the size of `path` if it refers to a regular file on disk, so
-/// the encoder can pick a smaller block size for short inputs. Returns
-/// `None` for stdin, missing files, and non-regular files.
-fn regular_file_size(path: Option<&Path>) -> Option<u64> {
-    let path = path?;
-    if path == Path::new("-") {
-        return None;
-    }
-    let metadata = std::fs::metadata(path).ok()?;
-    metadata.is_file().then_some(metadata.len())
-}
-
-/// Picks the LZ4 frame block size to match upstream `lz4` CLI behaviour:
-/// 64 KiB blocks for inputs at most 64 KiB, 4 MiB blocks otherwise (or
-/// when the size is unknown, e.g. stdin).
-fn cli_block_size(input_size: Option<u64>) -> BlockSize {
-    match input_size {
-        Some(size) if size <= 64 * 1024 => BlockSize::Max64KB,
+/// Choose the smallest supported block size that holds the first read,
+/// as upstream does for a single-block frame.
+fn cli_block_size(size: usize) -> BlockSize {
+    match size {
+        0..=65_536 => BlockSize::Max64KB,
+        65_537..=262_144 => BlockSize::Max256KB,
+        262_145..=1_048_576 => BlockSize::Max1MB,
         _ => BlockSize::Max4MB,
     }
 }
 
-/// Compresses `reader` into `writer` as a single `.lz4` frame using the
-/// CLI's upstream-matching preferences (see module docs). `level` follows
-/// the upstream remap where `0..=2` route through fast mode and `3..=12`
-/// through HC, and `input_size` (when known) selects between 64 KiB and
-/// 4 MiB frame blocks.
-fn compress(
-    reader: &mut dyn Read,
-    writer: Box<dyn Write>,
-    level: u32,
-    input_size: Option<u64>,
-) -> io::Result<()> {
-    // Match upstream `lz4` CLI's level→mode mapping: levels 0, 1, 2 are
-    // fast-mode (acceleration variants of `LZ4_compress_fast`), level 3+
-    // is HC. Without this, our CLI's `-l 1`/`-l 2` would route through
-    // HC level 1/2 (LZ4MID) and produce a different .lz4 file than
-    // `lz4 -1`/`lz4 -2`. The library API (`LZ4_compress_HC` at level 1)
-    // is unaffected — this remap only happens at the CLI layer.
+/// Compress a single frame, using the same first-block probe for files and pipes.
+fn compress(reader: &mut dyn Read, writer: &mut dyn Write, level: u32) -> io::Result<()> {
+    let mut buffer = vec![0u8; COPY_BUFFER_SIZE];
+    let mut used = 0;
+    while used < buffer.len() {
+        let n = read_retry(reader, &mut buffer[used..])?;
+        if n == 0 {
+            break;
+        }
+        used += n;
+    }
+
+    // Match the system lz4 1.9.4 CLI's fast-mode mapping at levels 0 through 2.
     let effective_level = if level < 3 { 0 } else { level };
     let mut builder = lz4::EncoderBuilder::new();
     builder
         .level(effective_level)
-        .block_size(cli_block_size(input_size))
+        .block_size(cli_block_size(used))
         .block_mode(BlockMode::Independent)
         .block_checksum(BlockChecksum::NoBlockChecksum)
         .checksum(ContentChecksum::ChecksumEnabled);
     let mut encoder = builder.build(writer)?;
-    // Use a 4 MiB staging buffer instead of `io::copy`'s 8 KiB stack buffer
-    // so the frame block size (also 4 MiB for larger files) is fed to the
-    // encoder in one shot and we don't pay per-8KB `memmove` overhead.
-    copy_large(reader, &mut encoder)?;
-    let (mut writer, result) = encoder.finish();
+    encoder.write_all(&buffer[..used])?;
+    if used == buffer.len() {
+        copy_large(reader, &mut encoder, &mut buffer)?;
+    }
+    let (writer, result) = encoder.finish();
     result?;
     writer.flush()
 }
@@ -267,34 +276,144 @@ fn compress(
 /// emitting the decompressed bytes to `writer`. Stops cleanly when the
 /// reader reports EOF between frames.
 fn decompress_concatenated(reader: &mut dyn BufRead, writer: &mut dyn Write) -> io::Result<()> {
+    let mut buffer = vec![0u8; COPY_BUFFER_SIZE];
     loop {
-        if reader.fill_buf()?.is_empty() {
-            return Ok(());
+        match reader.fill_buf() {
+            Ok([]) => return Ok(()),
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
         }
         let mut decoder = lz4::Decoder::new(&mut *reader)?;
-        copy_large(&mut decoder, writer)?;
+        copy_large(&mut decoder, writer, &mut buffer)?;
         let (_, result) = decoder.finish();
         result?;
     }
 }
 
-/// Copies `reader` to `writer` using a [`COPY_BUFFER_SIZE`] staging buffer
-/// (4 MiB) instead of `io::copy`'s default 8 KiB, so the encoder receives
-/// full frame blocks in one call.
-fn copy_large(reader: &mut dyn Read, writer: &mut dyn Write) -> io::Result<u64> {
-    let mut buffer = vec![0u8; COPY_BUFFER_SIZE];
-    let mut total = 0u64;
+fn read_retry(reader: &mut dyn Read, buffer: &mut [u8]) -> io::Result<usize> {
     loop {
-        let n = reader.read(&mut buffer)?;
+        match reader.read(buffer) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+/// Reuse the initial staging buffer across blocks and concatenated frames.
+fn copy_large(reader: &mut dyn Read, writer: &mut dyn Write, buffer: &mut [u8]) -> io::Result<()> {
+    loop {
+        let n = read_retry(reader, buffer)?;
         if n == 0 {
-            return Ok(total);
+            return Ok(());
         }
         writer.write_all(&buffer[..n])?;
-        total += n as u64;
     }
 }
 
 /// Builds an [`io::ErrorKind::InvalidInput`] error with a static message.
 fn invalid_input(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ShortReads<'a> {
+        bytes: &'a [u8],
+        interrupt: bool,
+    }
+
+    impl Read for ShortReads<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.interrupt = !self.interrupt;
+            if self.interrupt {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let n = buf.len().min(4093);
+            self.bytes.read(&mut buf[..n])
+        }
+    }
+
+    #[test]
+    fn short_reads_select_upstream_block_sizes() {
+        for (len, bd) in [
+            (0, 0x40),
+            (65_536, 0x40),
+            (65_537, 0x50),
+            (262_144, 0x50),
+            (262_145, 0x60),
+            (1_048_576, 0x60),
+            (1_048_577, 0x70),
+            (COPY_BUFFER_SIZE + 1, 0x70),
+        ] {
+            let input = vec![b'a'; len];
+            let mut reader = ShortReads {
+                bytes: &input,
+                interrupt: false,
+            };
+            let mut frame = Vec::new();
+            compress(&mut reader, &mut frame, 1).unwrap();
+            assert_eq!(frame[5], bd, "input length {len}");
+            let mut output = Vec::new();
+            decompress_concatenated(&mut frame.as_slice(), &mut output).unwrap();
+            assert_eq!(output, input);
+        }
+    }
+
+    #[test]
+    fn interrupted_reads_resume_between_and_within_frames() {
+        let mut frames = Vec::new();
+        compress(&mut &b"first"[..], &mut frames, 1).unwrap();
+        compress(&mut &b"second"[..], &mut frames, 1).unwrap();
+        let mut reader = BufReader::with_capacity(
+            2,
+            ShortReads {
+                bytes: &frames,
+                interrupt: false,
+            },
+        );
+        let mut output = Vec::new();
+        decompress_concatenated(&mut reader, &mut output).unwrap();
+        assert_eq!(output, b"firstsecond");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn implicit_output_preserves_non_utf8_filename() {
+        use std::os::unix::ffi::OsStrExt;
+        let input = Path::new(OsStr::from_bytes(b"data-\xff.lz4"));
+        assert_eq!(
+            strip_lz4_suffix(input).unwrap().as_os_str().as_bytes(),
+            b"data-\xff"
+        );
+    }
+
+    #[test]
+    fn force_preserves_input_when_output_is_the_same_file() {
+        let path = std::env::temp_dir().join(format!("lz4-cli-{}", std::process::id()));
+        let mut file = File::create_new(&path).unwrap();
+        file.write_all(b"preserve me").unwrap();
+        drop(file);
+        let check = |output: &Path| {
+            let cli = Cli::parse_from([
+                OsStr::new("lz4"),
+                OsStr::new("-f"),
+                path.as_os_str(),
+                output.as_os_str(),
+            ]);
+            assert_eq!(run(cli).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(std::fs::read(&path).unwrap(), b"preserve me");
+        };
+        check(&path);
+        #[cfg(unix)]
+        {
+            let alias = path.with_extension("alias");
+            std::fs::hard_link(&path, &alias).unwrap();
+            check(&alias);
+            std::fs::remove_file(alias).unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 }

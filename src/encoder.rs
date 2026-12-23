@@ -35,10 +35,8 @@ struct EncoderContext {
 pub struct EncoderBuilder {
     block_size: BlockSize,
     block_mode: BlockMode,
-    // 1: each block followed by a checksum of block's compressed data; 0: disabled (default)
     block_checksum: BlockChecksum,
     checksum: ContentChecksum,
-    // 0 == default (fast mode); values above 16 count as 16; values below 0 count as 0
     level: u32,
     // 1 == always flush (reduce need for tmp buffer)
     auto_flush: bool,
@@ -60,7 +58,9 @@ pub struct Encoder<W> {
     limit: usize,
     auto_flush: bool,
     input: Vec<u8>,
-    buffer: Vec<u8>,
+    buffer: Box<[u8]>,
+    pending: std::ops::Range<usize>,
+    deferred_error: Option<std::io::Error>,
 }
 
 impl EncoderBuilder {
@@ -110,11 +110,12 @@ impl EncoderBuilder {
         self
     }
 
-    /// Sets the compression level. `0` selects fast mode; levels `3..=12`
+    /// Sets the compression level. `0` selects fast mode; levels `2..=12`
     /// route through HC. Levels above 12 are clamped by the underlying
     /// implementation.
     pub fn level(&mut self, level: u32) -> &mut Self {
-        self.level = level;
+        // Raw frame levels are signed and negative values mean acceleration.
+        self.level = level.min(LZ4F_compressionLevel_max() as u32);
         self
     }
 
@@ -166,10 +167,16 @@ impl EncoderBuilder {
             limit: block_size,
             auto_flush: self.auto_flush,
             input: Vec::new(),
-            buffer: Vec::with_capacity(frame_block_output_capacity(
-                block_size,
-                matches!(self.block_checksum, BlockChecksum::BlockChecksumEnabled),
-            )),
+            pending: 0..0,
+            deferred_error: None,
+            buffer: vec![
+                0;
+                frame_block_output_capacity(
+                    block_size,
+                    matches!(self.block_checksum, BlockChecksum::BlockChecksumEnabled),
+                )
+            ]
+            .into_boxed_slice(),
         };
         encoder.write_header(&preferences)?;
         Ok(encoder)
@@ -184,30 +191,30 @@ impl Default for EncoderBuilder {
 
 impl<W: Write> Encoder<W> {
     fn write_header(&mut self, preferences: &LZ4FPreferences) -> Result<()> {
-        unsafe {
-            let len = check_error(LZ4F_compressBegin(
+        let len = check_error(unsafe {
+            LZ4F_compressBegin(
                 self.c.c,
                 self.buffer.as_mut_ptr(),
-                self.buffer.capacity() as size_t,
+                self.buffer.len(),
                 preferences,
-            ))?;
-            self.buffer.set_len(len);
-        }
-        self.w.write_all(&self.buffer)
+            )
+        })?;
+        self.w.write_all(&self.buffer[..len])
     }
 
     fn write_end(&mut self) -> Result<()> {
-        self.write_pending()?;
-        unsafe {
-            let len = check_error(LZ4F_compressEnd(
+        self.drain_output()?;
+        self.encode_pending()?;
+        self.drain_output()?;
+        let len = check_error(unsafe {
+            LZ4F_compressEnd(
                 self.c.c,
                 self.buffer.as_mut_ptr(),
-                self.buffer.capacity() as size_t,
+                self.buffer.len(),
                 ptr::null(),
-            ))?;
-            self.buffer.set_len(len);
-        };
-        self.w.write_all(&self.buffer)
+            )
+        })?;
+        self.w.write_all(&self.buffer[..len])
     }
 
     /// Immutable writer reference.
@@ -215,38 +222,49 @@ impl<W: Write> Encoder<W> {
         &self.w
     }
 
-    fn write_update(&mut self, input: &[u8]) -> Result<()> {
-        unsafe {
-            let len = check_error(LZ4F_compressUpdate(
+    // Compression advances the stream before the sink accepts its output.
+    // Keep the unwritten suffix across short writes and retriable errors.
+    fn drain_output(&mut self) -> Result<()> {
+        if let Some(err) = self.deferred_error.take() {
+            return Err(err);
+        }
+        while !self.pending.is_empty() {
+            match self.w.write(&self.buffer[self.pending.clone()]) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(n) => self.pending.start += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_update(&mut self, input: &[u8]) -> Result<()> {
+        debug_assert!(self.pending.is_empty());
+        self.pending = 0..check_error(unsafe {
+            LZ4F_compressUpdate(
                 self.c.c,
                 self.buffer.as_mut_ptr(),
-                self.buffer.capacity() as size_t,
+                self.buffer.len(),
                 input.as_ptr(),
                 input.len() as size_t,
                 ptr::null(),
-            ))?;
-            self.buffer.set_len(len);
-        }
-        self.w.write_all(&self.buffer)
+            )
+        })?;
+        Ok(())
     }
 
-    fn write_pending(&mut self) -> Result<()> {
-        if self.input.is_empty() {
-            return Ok(());
+    fn encode_pending(&mut self) -> Result<()> {
+        if !self.input.is_empty() {
+            let mut input = std::mem::take(&mut self.input);
+            let result = self.encode_update(&input);
+            if result.is_ok() {
+                input.clear();
+            }
+            self.input = input;
+            result?;
         }
-        unsafe {
-            let len = check_error(LZ4F_compressUpdate(
-                self.c.c,
-                self.buffer.as_mut_ptr(),
-                self.buffer.capacity() as size_t,
-                self.input.as_ptr(),
-                self.input.len() as size_t,
-                ptr::null(),
-            ))?;
-            self.buffer.set_len(len);
-        }
-        self.input.clear();
-        self.w.write_all(&self.buffer)
+        Ok(())
     }
 
     /// Finalises the LZ4 frame.
@@ -264,57 +282,52 @@ impl<W: Write> Encoder<W> {
 
 impl<W: Write> Write for Encoder<W> {
     fn write(&mut self, buffer: &[u8]) -> Result<usize> {
-        if self.auto_flush {
-            let mut offset = 0;
-            while offset < buffer.len() {
-                let end = cmp::min(offset + self.limit, buffer.len());
-                self.write_update(&buffer[offset..end])?;
-                offset = end;
-            }
-            return Ok(buffer.len());
+        if buffer.is_empty() {
+            return Ok(0);
         }
-
+        self.drain_output()?;
         let mut offset = 0;
         while offset < buffer.len() {
-            let remaining = buffer.len() - offset;
-            if self.input.is_empty() && remaining >= self.limit {
-                let end = offset + self.limit;
-                self.write_update(&buffer[offset..end])?;
-                offset = end;
-                continue;
+            let remaining = &buffer[offset..];
+            if self.auto_flush || (self.input.is_empty() && remaining.len() >= self.limit) {
+                let size = cmp::min(remaining.len(), self.limit);
+                self.encode_update(&remaining[..size])?;
+                offset += size;
+            } else {
+                let size = cmp::min(remaining.len(), self.limit - self.input.len());
+                if self.input.capacity() < self.limit {
+                    self.input.reserve_exact(self.limit - self.input.len());
+                }
+                self.input.extend_from_slice(&remaining[..size]);
+                offset += size;
+                if self.input.len() < self.limit {
+                    break;
+                }
+                self.encode_pending()?;
             }
-
-            let available = self.limit - self.input.len();
-            let size = cmp::min(remaining, available);
-            if self.input.capacity() < self.limit {
-                self.input.reserve_exact(self.limit - self.input.capacity());
-            }
-            self.input.extend_from_slice(&buffer[offset..offset + size]);
-            offset += size;
-            if self.input.len() == self.limit {
-                self.write_pending()?;
+            if let Err(err) = self.drain_output() {
+                // Write::write must report bytes already accepted. Surface the
+                // sink error on the next write, flush or finish.
+                self.deferred_error = Some(err);
+                break;
             }
         }
-        Ok(buffer.len())
+        Ok(offset)
     }
 
     fn flush(&mut self) -> Result<()> {
-        self.write_pending()?;
-        loop {
-            unsafe {
-                let len = check_error(LZ4F_flush(
-                    self.c.c,
-                    self.buffer.as_mut_ptr(),
-                    self.buffer.capacity() as size_t,
-                    ptr::null(),
-                ))?;
-                if len == 0 {
-                    break;
-                }
-                self.buffer.set_len(len);
-            };
-            self.w.write_all(&self.buffer)?;
-        }
+        self.drain_output()?;
+        self.encode_pending()?;
+        self.drain_output()?;
+        self.pending = 0..check_error(unsafe {
+            LZ4F_flush(
+                self.c.c,
+                self.buffer.as_mut_ptr(),
+                self.buffer.len(),
+                ptr::null(),
+            )
+        })?;
+        self.drain_output()?;
         self.w.flush()
     }
 }
@@ -344,6 +357,66 @@ mod test {
     use super::EncoderBuilder;
     use crate::liblz4::{BlockChecksum, ContentChecksum};
     use std::io::{Read, Write};
+
+    #[test]
+    fn large_unsigned_levels_select_maximum_compression() {
+        let encode = |level| {
+            let mut encoder = EncoderBuilder::new()
+                .level(level)
+                .build(Vec::new())
+                .unwrap();
+            encoder.write_all(include_bytes!("encoder.rs")).unwrap();
+            let (frame, status) = encoder.finish();
+            status.unwrap();
+            frame
+        };
+        assert_eq!(encode(u32::MAX), encode(12));
+    }
+
+    #[test]
+    fn short_write_then_retry_preserves_block() {
+        #[derive(Default)]
+        struct Sink {
+            bytes: Vec<u8>,
+            calls: usize,
+        }
+        impl Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                // Accept the header, then only three bytes of the first block.
+                match self.calls {
+                    2 => self.bytes.write(&buf[..3]),
+                    3 => Err(std::io::ErrorKind::WouldBlock.into()),
+                    _ => self.bytes.write(buf),
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for auto in [false, true] {
+            let mut encoder = EncoderBuilder::new()
+                .auto_flush(auto)
+                .build(Sink::default())
+                .unwrap();
+            let input = b"partial writes can be retried";
+            assert_eq!(encoder.write(input).unwrap(), input.len());
+            assert_eq!(
+                encoder.flush().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            encoder.flush().unwrap();
+            encoder.write_all(b"!").unwrap();
+            let (sink, result) = encoder.finish();
+            result.unwrap();
+            let mut decoded = Vec::new();
+            crate::Decoder::new(&sink.bytes[..])
+                .unwrap()
+                .read_to_end(&mut decoded)
+                .unwrap();
+            assert_eq!(decoded, b"partial writes can be retried!");
+        }
+    }
 
     #[test]
     fn test_encoder_smoke() {

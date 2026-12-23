@@ -114,6 +114,9 @@ pub fn compress_to_buffer(
     let dec_size;
     {
         let dst_buf = if prepend_size {
+            if buffer.len() < 4 {
+                return Err(Error::other("Compression failed"));
+            }
             let size = src.len() as u32;
             buffer[0] = size as u8;
             buffer[1] = (size >> 8) as u8;
@@ -124,7 +127,7 @@ pub fn compress_to_buffer(
             buffer
         };
 
-        let buf_len = dst_buf.len() as i32;
+        let buf_len = dst_buf.len().min(i32::MAX as usize) as i32;
 
         dec_size = match mode {
             Some(CompressionMode::HIGHCOMPRESSION(level)) => unsafe {
@@ -214,6 +217,18 @@ fn get_decompressed_size(src: &[u8], uncompressed_size: Option<i32>) -> Result<u
 pub fn decompress(src: &[u8], uncompressed_size: Option<i32>) -> Result<Vec<u8>> {
     let size = get_decompressed_size(src, uncompressed_size)?;
 
+    // An LZ4 block expands at most ~255x, so a size prefix beyond that bound
+    // cannot be valid; reject it instead of allocating up to 2 GiB.
+    if uncompressed_size.is_none() {
+        let max_size = (src.len() - 4).saturating_mul(255).saturating_add(16);
+        if size > max_size {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "Parsed size prefix exceeds the maximum possible decompressed size.",
+            ));
+        }
+    }
+
     let mut buffer = vec![0u8; size];
 
     let sz = decompress_to_buffer(src, uncompressed_size, &mut buffer)?;
@@ -278,6 +293,13 @@ pub fn decompress_to_buffer(
         return Err(Error::new(
             ErrorKind::InvalidInput,
             "buffer isn't large enough to hold decompressed data",
+        ));
+    }
+
+    if src.len() > i32::MAX as usize {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "Compressed input too long.",
         ));
     }
 
@@ -435,5 +457,19 @@ mod test {
         let comp_with_prefix = compress(&v, None, true).unwrap();
         dbg!(&comp_with_prefix);
         assert_eq!(v, decompress(&comp_with_prefix, None).unwrap());
+    }
+
+    #[test]
+    fn compress_to_buffer_with_prefix_rejects_tiny_buffer() {
+        let mut buf = [0u8; 3];
+        assert!(compress_to_buffer(b"hello", None, true, &mut buf).is_err());
+    }
+
+    #[test]
+    fn decompress_rejects_impossible_size_prefix() {
+        // 4-byte prefix claiming 256 MiB followed by a single empty token.
+        let src = [0x00, 0x00, 0x00, 0x10, 0x00];
+        let err = decompress(&src, None).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }
