@@ -30,6 +30,10 @@ required-features = ["cli"]
 [features]
 default = []
 cli = ["dep:clap"]
+# Export the `LZ4_*` / `LZ4F_*` functions under their C names. Off by default:
+# the names would replace a real C LZ4 linked or loaded in the same process,
+# and the state layouts differ.
+c-abi = []
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"], optional = true }

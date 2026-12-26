@@ -46,6 +46,8 @@ pub struct Decoder<R> {
     len: usize,
     next: usize,
     drain_pending: bool,
+    // The context must not be used again after `LZ4F_decompress` fails.
+    failed: Option<LZ4FErrorCode>,
 }
 
 // No interior mutability, so Decoder is Sync as long as R is Sync.
@@ -65,6 +67,7 @@ impl<R: Read> Decoder<R> {
             // Read the minimum header before deciding how much input to request.
             next: 7,
             drain_pending: false,
+            failed: None,
         })
     }
 
@@ -98,6 +101,9 @@ impl<R: Read> Read for Decoder<R> {
         if self.next == 0 || buf.is_empty() {
             return Ok(0);
         }
+        if let Some(code) = self.failed {
+            check_error(code)?;
+        }
         let mut dst_offset: usize = 0;
         while dst_offset == 0 {
             if self.pos >= self.len {
@@ -110,7 +116,13 @@ impl<R: Read> Read for Decoder<R> {
                     } else {
                         self.next
                     };
-                    self.len = self.r.read(&mut self.buf[0..need])?;
+                    let n = self.r.read(&mut self.buf[0..need])?;
+                    // `Read` is a safe trait: a wrong count must not become
+                    // an out-of-bounds input length for the decompressor.
+                    if n > need {
+                        return Err(Error::other("reader returned an invalid length"));
+                    }
+                    self.len = n;
                     // NOTE: we do not exit here if there was nothing read
                     // The lz4 context may still have more bytes to emit.
                 }
@@ -119,7 +131,7 @@ impl<R: Read> Read for Decoder<R> {
             while (dst_offset < buf.len()) && ((self.pos < self.len) || self.len == 0) {
                 let mut src_size = (self.len - self.pos) as size_t;
                 let mut dst_size = (buf.len() - dst_offset) as size_t;
-                let len = check_error(unsafe {
+                let code = unsafe {
                     LZ4F_decompress(
                         self.c.c,
                         buf[dst_offset..].as_mut_ptr(),
@@ -128,7 +140,11 @@ impl<R: Read> Read for Decoder<R> {
                         &mut src_size,
                         ptr::null(),
                     )
-                })?;
+                };
+                if LZ4F_isError(code) != 0 {
+                    self.failed = Some(code);
+                }
+                let len = check_error(code)?;
                 self.pos += src_size as usize;
                 dst_offset += dst_size as usize;
                 // A decoder owns exactly one frame. Preserve the following
@@ -266,6 +282,49 @@ mod test {
         decoder.read_to_end(&mut actual).unwrap();
         assert_eq!(expected, actual);
         finish_decode(decoder);
+    }
+
+    #[test]
+    fn decoder_stays_failed_after_an_error() {
+        // Frame header with block checksums, then a three-byte compressed
+        // block whose checksum is wrong. Retrying used to abort the process.
+        let mut input = finish_encode(EncoderBuilder::new().build(Vec::new()).unwrap());
+        input.truncate(7);
+        input.extend_from_slice(&3u32.to_le_bytes());
+        input.extend_from_slice(&[0x20, 65, 66, 1, 2, 3, 4]);
+        input.extend_from_slice(&[0; 64]);
+
+        // Both the direct and the buffered (one byte at a time) block paths.
+        for chunk in [usize::MAX, 1] {
+            let mut decoder = Decoder::new(Chunked(&input, chunk)).unwrap();
+            for _ in 0..3 {
+                let err = decoder.read(&mut [0; 100]).unwrap_err();
+                assert!(err.to_string().contains("ERROR_blockChecksum_invalid"));
+            }
+            assert!(decoder.finish().1.is_err());
+        }
+    }
+
+    #[test]
+    fn reader_reporting_too_many_bytes_is_rejected() {
+        struct Lying;
+        impl Read for Lying {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                buf.fill(0);
+                Ok(1 << 24)
+            }
+        }
+        let err = Decoder::new(Lying).unwrap().read(&mut [0; 16]).unwrap_err();
+        assert!(err.to_string().contains("invalid length"));
+    }
+
+    struct Chunked<'a>(&'a [u8], usize);
+
+    impl Read for Chunked<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let n = buf.len().min(self.1);
+            self.0.read(&mut buf[..n])
+        }
     }
 
     #[test]

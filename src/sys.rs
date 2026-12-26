@@ -526,13 +526,13 @@ impl Default for DecompressionCtx {
 }
 
 /// Library version number; useful to check dll version. Requires v1.3.0+.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_versionNumber() -> c_int {
     LZ4_VERSION_NUMBER
 }
 
 /// Library version string; useful to check dll version. Requires v1.7.5+.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub extern "C" fn LZ4_versionString() -> *const c_char {
     LZ4_VERSION_STRING_BYTES.as_ptr() as *const c_char
 }
@@ -546,7 +546,7 @@ pub extern "C" fn LZ4_versionString() -> *const c_char {
 /// - `inputSize` : max supported value is `LZ4_MAX_INPUT_SIZE`
 /// - return : maximum output size in a "worst case" scenario,
 ///   or 0 if input size is incorrect (too large or negative)
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compressBound(size: c_int) -> c_int {
     if !(0..=LZ4_MAX_INPUT_SIZE).contains(&size) {
         0
@@ -569,7 +569,7 @@ pub unsafe extern "C" fn LZ4_compressBound(size: c_int) -> c_int {
 ///
 /// Note : This function is protected against buffer overflow scenarios
 /// (never writes outside `dst` buffer, nor reads outside `source` buffer).
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compress_default(
     source: *const c_char,
     dest: *mut c_char,
@@ -580,7 +580,7 @@ pub unsafe extern "C" fn LZ4_compress_default(
 }
 
 /// Obsolete compression function (since v1.7.3). Use `LZ4_compress_default()` instead.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compress(
     source: *const c_char,
     dest: *mut c_char,
@@ -590,7 +590,7 @@ pub unsafe extern "C" fn LZ4_compress(
 }
 
 /// Obsolete compression function (since v1.7.3). Use `LZ4_compress_default()` instead.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compress_limitedOutput(
     source: *const c_char,
     dest: *mut c_char,
@@ -601,7 +601,7 @@ pub unsafe extern "C" fn LZ4_compress_limitedOutput(
 }
 
 /// Obsolete compression function (since v1.7.3). Use `LZ4_compress_fast_extState()` instead.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compress_withState(
     state: *mut c_void,
     source: *const c_char,
@@ -619,7 +619,7 @@ pub unsafe extern "C" fn LZ4_compress_withState(
 }
 
 /// Obsolete compression function (since v1.7.3). Use `LZ4_compress_fast_extState()` instead.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compress_limitedOutput_withState(
     state: *mut c_void,
     source: *const c_char,
@@ -638,7 +638,7 @@ pub unsafe extern "C" fn LZ4_compress_limitedOutput_withState(
 /// `LZ4_compress_default()`. Values `<= 0` will be replaced by `LZ4_ACCELERATION_DEFAULT`
 /// (currently == 1). Values `> LZ4_ACCELERATION_MAX` will be replaced by `LZ4_ACCELERATION_MAX`
 /// (currently == 65537).
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compress_fast(
     source: *const c_char,
     dest: *mut c_char,
@@ -664,7 +664,7 @@ pub unsafe extern "C" fn LZ4_compress_fast(
 
 /// Returns the size in bytes required for an `LZ4_compress_fast_extState()` state buffer.
 /// Allocate on 8-byte boundaries (a normal `malloc()` is sufficient).
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub extern "C" fn LZ4_sizeofState() -> c_int {
     std::mem::size_of::<FastStream>() as c_int
 }
@@ -674,7 +674,7 @@ pub extern "C" fn LZ4_sizeofState() -> c_int {
 /// Use `LZ4_sizeofState()` to know how much memory must be allocated, and allocate it on
 /// 8-byte boundaries (using `malloc()` typically). Then, provide this buffer as `state` to
 /// the compression function.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compress_fast_extState(
     state: *mut c_void,
     source: *const c_char,
@@ -710,7 +710,7 @@ pub unsafe extern "C" fn LZ4_compress_fast_extState(
 /// this function initializes the provided state with a call to something like
 /// `LZ4_resetStream_fast()` while `LZ4_compress_fast_extState()` starts with a call to
 /// `LZ4_resetStream()`.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compress_fast_extState_fastReset(
     state: *mut c_void,
     source: *const c_char,
@@ -776,7 +776,7 @@ unsafe fn compress_dest_size_entry(
 /// Note 2 : from v1.8.2 to v1.9.1, this function had a bug (fixed in v1.9.2+): the produced
 ///          compressed content could, in rare circumstances, require to be decompressed into
 ///          a destination buffer larger by at least 1 byte than `decompressedSize`.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compress_destSize(
     src: *const c_char,
     dst: *mut c_char,
@@ -789,7 +789,7 @@ pub unsafe extern "C" fn LZ4_compress_destSize(
 /// `LZ4_compress_destSize_extState()` : introduced in v1.10.0.
 /// Same as `LZ4_compress_destSize()`, but using an externally allocated state. Also exposes
 /// `acceleration`.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compress_destSize_extState(
     state: *mut c_void,
     src: *const c_char,
@@ -815,7 +815,7 @@ pub unsafe extern "C" fn LZ4_compress_destSize_extState(
 /// will work. Values `> LZ4HC_CLEVEL_MAX` behave the same as `LZ4HC_CLEVEL_MAX`.
 ///
 /// - return : the number of bytes written into `dst` or 0 if compression fails.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compress_HC(
     src: *const c_char,
     dst: *mut c_char,
@@ -835,7 +835,7 @@ pub unsafe extern "C" fn LZ4_compress_HC(
 
 /// Returns the size in bytes required for an `LZ4_compress_HC_extStateHC()` state buffer.
 /// Memory segment must be aligned on 8-byte boundaries.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub extern "C" fn LZ4_sizeofStateHC() -> c_int {
     cmp::max(
         std::mem::size_of::<HcStreamCtx>(),
@@ -847,7 +847,7 @@ pub extern "C" fn LZ4_sizeofStateHC() -> c_int {
 /// Same as `LZ4_compress_HC()`, but using an externally allocated memory segment for `state`.
 /// `state` size is provided by `LZ4_sizeofStateHC()`. Memory segment must be aligned on
 /// 8-byte boundaries (which a normal `malloc()` should do properly).
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compress_HC_extStateHC(
     stateHC: *mut c_void,
     src: *const c_char,
@@ -873,7 +873,7 @@ pub unsafe extern "C" fn LZ4_compress_HC_extStateHC(
 /// this function initializes the provided state with a call to `LZ4_resetStreamHC_fast()`
 /// while `LZ4_compress_HC_extStateHC()` starts with a call to `LZ4_resetStreamHC()`.
 /// Returns 0 if `state` is not correctly aligned.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compress_HC_extStateHC_fastReset(
     state: *mut c_void,
     src: *const c_char,
@@ -913,7 +913,7 @@ pub unsafe extern "C" fn LZ4_compress_HC_extStateHC_fastReset(
 /// - return : the number of bytes written into `dst` (necessarily `<= targetDstSize`) or 0
 ///   if compression fails.
 /// - `*srcSizePtr` : on success, updated to indicate how many bytes were read from `src`.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compress_HC_destSize(
     stateHC: *mut c_void,
     src: *const c_char,
@@ -942,7 +942,7 @@ pub unsafe extern "C" fn LZ4_compress_HC_destSize(
 }
 
 /// Deprecated HC compression function. Use `LZ4_compress_HC()` instead.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compressHC(
     src: *const c_char,
     dst: *mut c_char,
@@ -952,7 +952,7 @@ pub unsafe extern "C" fn LZ4_compressHC(
 }
 
 /// Deprecated HC compression function. Use `LZ4_compress_HC()` instead.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compressHC_limitedOutput(
     src: *const c_char,
     dst: *mut c_char,
@@ -963,7 +963,7 @@ pub unsafe extern "C" fn LZ4_compressHC_limitedOutput(
 }
 
 /// Deprecated HC compression function. Use `LZ4_compress_HC()` instead.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compressHC2(
     src: *const c_char,
     dst: *mut c_char,
@@ -974,7 +974,7 @@ pub unsafe extern "C" fn LZ4_compressHC2(
 }
 
 /// Deprecated HC compression function. Use `LZ4_compress_HC()` instead.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compressHC2_limitedOutput(
     src: *const c_char,
     dst: *mut c_char,
@@ -986,7 +986,7 @@ pub unsafe extern "C" fn LZ4_compressHC2_limitedOutput(
 }
 
 /// Deprecated HC compression function. Use `LZ4_compress_HC_extStateHC()` instead.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compressHC_withStateHC(
     state: *mut c_void,
     src: *const c_char,
@@ -997,7 +997,7 @@ pub unsafe extern "C" fn LZ4_compressHC_withStateHC(
 }
 
 /// Deprecated HC compression function. Use `LZ4_compress_HC_extStateHC()` instead.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compressHC_limitedOutput_withStateHC(
     state: *mut c_void,
     src: *const c_char,
@@ -1009,7 +1009,7 @@ pub unsafe extern "C" fn LZ4_compressHC_limitedOutput_withStateHC(
 }
 
 /// Deprecated HC compression function. Use `LZ4_compress_HC_extStateHC()` instead.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compressHC2_withStateHC(
     state: *mut c_void,
     src: *const c_char,
@@ -1021,7 +1021,7 @@ pub unsafe extern "C" fn LZ4_compressHC2_withStateHC(
 }
 
 /// Deprecated HC compression function. Use `LZ4_compress_HC_extStateHC()` instead.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compressHC2_limitedOutput_withStateHC(
     state: *mut c_void,
     src: *const c_char,
@@ -1049,7 +1049,7 @@ pub unsafe extern "C" fn LZ4_compressHC2_limitedOutput_withStateHC(
 ///
 /// Note 2 : `compressedSize` and `dstCapacity` must be provided to the function, the
 /// compressed block does not contain them.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_decompress_safe(
     source: *const c_char,
     dest: *mut c_char,
@@ -1083,7 +1083,7 @@ pub unsafe extern "C" fn LZ4_decompress_safe(
 ///
 /// Performance tip : Decompression speed can be substantially increased when
 /// `dst == dictStart + dictSize`.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_decompress_safe_usingDict(
     source: *const c_char,
     dest: *mut c_char,
@@ -1154,7 +1154,7 @@ pub unsafe extern "C" fn LZ4_decompress_safe_usingDict(
 ///          at most, generate block's decompressed size.
 /// Note 4 : If `srcSize` is _larger_ than block's compressed size, then `targetOutputSize`
 ///          **MUST** be `<=` block's decompressed size. Otherwise, *silent corruption will occur*.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_decompress_safe_partial(
     source: *const c_char,
     dest: *mut c_char,
@@ -1184,7 +1184,7 @@ pub unsafe extern "C" fn LZ4_decompress_safe_partial(
 ///
 /// Performance tip : Decompression speed can be substantially increased when
 /// `dst == dictStart + dictSize`.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_decompress_safe_partial_usingDict(
     source: *const c_char,
     dest: *mut c_char,
@@ -1252,7 +1252,7 @@ pub unsafe extern "C" fn LZ4_decompress_safe_partial_usingDict(
 /// this ring buffer to be compatible with any source respecting `maxBlockSize` condition.
 ///
 /// - return : minimum ring buffer size, or 0 if there is an error (invalid `maxBlockSize`).
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub extern "C" fn LZ4_decoderRingBufferSize(maxBlockSize: c_int) -> c_int {
     if !(0..=LZ4_MAX_INPUT_SIZE).contains(&maxBlockSize) {
         return 0;
@@ -1277,7 +1277,7 @@ pub extern "C" fn LZ4_decoderRingBufferSize(maxBlockSize: c_int) -> c_int {
 /// amount of input, past input buffer bounds. Match offsets are not validated, so match reads
 /// from `src` may underflow too. Use these functions in trusted environments with trusted
 /// data **only**.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_decompress_fast(
     source: *const c_char,
     dest: *mut c_char,
@@ -1300,7 +1300,7 @@ pub unsafe extern "C" fn LZ4_decompress_fast(
 /// Deprecated; use `LZ4_decompress_safe_partial_usingDict()` instead.
 /// Variant of `LZ4_decompress_fast()` accepting an external dictionary. Same security
 /// caveats apply: only use with trusted data.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_decompress_fast_usingDict(
     source: *const c_char,
     dest: *mut c_char,
@@ -1341,7 +1341,7 @@ pub unsafe extern "C" fn LZ4_decompress_fast_usingDict(
 }
 
 /// Obsolete decompression function (since v1.8.0). Use `LZ4_decompress_fast()` instead.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_uncompress(
     source: *const c_char,
     dest: *mut c_char,
@@ -1351,7 +1351,7 @@ pub unsafe extern "C" fn LZ4_uncompress(
 }
 
 /// Obsolete decompression function (since v1.8.0). Use `LZ4_decompress_safe()` instead.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_uncompress_unknownOutputSize(
     source: *const c_char,
     dest: *mut c_char,
@@ -1363,7 +1363,7 @@ pub unsafe extern "C" fn LZ4_uncompress_unknownOutputSize(
 
 /// Obsolete streaming decoding function (since v1.7.0). Use `LZ4_decompress_safe_usingDict()`
 /// instead.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_decompress_safe_withPrefix64k(
     source: *const c_char,
     dest: *mut c_char,
@@ -1392,7 +1392,7 @@ pub unsafe extern "C" fn LZ4_decompress_safe_withPrefix64k(
 
 /// Obsolete streaming decoding function (since v1.7.0). Use `LZ4_decompress_fast_usingDict()`
 /// instead.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_decompress_fast_withPrefix64k(
     source: *const c_char,
     dest: *mut c_char,
@@ -1419,7 +1419,7 @@ pub unsafe extern "C" fn LZ4_decompress_fast_withPrefix64k(
 /// Streaming variant of `LZ4_decompress_fast()` that uses the previously decoded data as a
 /// dictionary. Same security caveats apply as `LZ4_decompress_fast()`: use only with trusted
 /// data.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_decompress_fast_continue(
     stream: *mut LZ4StreamDecode,
     source: *const c_char,
@@ -1448,13 +1448,13 @@ pub unsafe extern "C" fn LZ4_decompress_fast_continue(
 }
 
 /// Tells when an `LZ4F_*` function result is an error code.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub extern "C" fn LZ4F_isError(code: size_t) -> c_uint {
     (code > lz4f_error(LZ4F_ERROR_MAX_CODE)) as c_uint
 }
 
 /// Returns the error code string corresponding to `code`; for debugging.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub extern "C" fn LZ4F_getErrorName(code: size_t) -> *const c_char {
     match code {
         ERROR_MAX_BLOCK_SIZE_INVALID => ERROR_MAX_BLOCK_SIZE_NAME.as_ptr() as *const c_char,
@@ -1490,7 +1490,7 @@ pub extern "C" fn LZ4F_getErrorName(code: size_t) -> *const c_char {
 
 /// Returns the `LZ4F_errorCodes` enum value corresponding to a function result.
 /// Returns 0 (`LZ4F_OK_NoError`) when the result is not an error.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub extern "C" fn LZ4F_getErrorCode(code: size_t) -> c_uint {
     if LZ4F_isError(code) == 0 {
         0
@@ -1500,13 +1500,13 @@ pub extern "C" fn LZ4F_getErrorCode(code: size_t) -> c_uint {
 }
 
 /// Returns the value of `LZ4F_VERSION` the library was compiled with.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub extern "C" fn LZ4F_getVersion() -> c_uint {
     LZ4F_VERSION
 }
 
 /// Returns the maximum allowed compression level (currently 12). Available since v1.8.0.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub extern "C" fn LZ4F_compressionLevel_max() -> c_int {
     LZ4HC_CLEVEL_MAX
 }
@@ -1515,7 +1515,7 @@ pub extern "C" fn LZ4F_compressionLevel_max() -> c_int {
 /// - return : in scalar format (`size_t`), the maximum block size associated with
 ///   `blockSizeID`, or an error code (can be tested using `LZ4F_isError()`) if
 ///   `blockSizeID` is invalid.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub extern "C" fn LZ4F_getBlockSize(blockSizeID: c_uint) -> size_t {
     let blockSizeID = if blockSizeID == 0 { 4 } else { blockSizeID };
     if !(4..=7).contains(&blockSizeID) {
@@ -1532,7 +1532,7 @@ pub extern "C" fn LZ4F_getBlockSize(blockSizeID: c_uint) -> size_t {
 /// If return `!= zero`, context creation failed. A created compression context can be employed
 /// multiple times for consecutive streaming operations. Once all streaming compression jobs
 /// are completed, the state object can be released using `LZ4F_freeCompressionContext()`.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_createCompressionContext(
     ctx: &mut LZ4FCompressionContext,
     version: c_uint,
@@ -1563,7 +1563,7 @@ pub unsafe extern "C" fn LZ4F_createCompressionContext(
 /// Releases an `LZ4F_cctx` previously created by `LZ4F_createCompressionContext()`.
 /// Always successful: the return value can be ignored. Works fine with `NULL` input pointers
 /// (does nothing).
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_freeCompressionContext(ctx: LZ4FCompressionContext) -> LZ4FErrorCode {
     if !ctx.0.is_null() {
         drop(Box::from_raw(ctx.0 as *mut CompressionCtx));
@@ -1573,7 +1573,7 @@ pub unsafe extern "C" fn LZ4F_freeCompressionContext(ctx: LZ4FCompressionContext
 
 /// Context size inspection (v1.10.1+). Returns the total memory footprint of the provided
 /// compression context, or 0 if `ctx` is null.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_cctx_size(ctx: LZ4FCompressionContext) -> size_t {
     if ctx.0.is_null() {
         0
@@ -1597,7 +1597,7 @@ pub unsafe extern "C" fn LZ4F_cctx_size(ctx: LZ4FCompressionContext) -> size_t {
 ///
 /// - return : number of bytes written into `dstBuffer` for the header, or an error code
 ///   (which can be tested using `LZ4F_isError()`).
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_compressBegin(
     ctx: LZ4FCompressionContext,
     dstBuffer: *mut u8,
@@ -1642,7 +1642,7 @@ pub unsafe extern "C" fn LZ4F_compressBegin(
 /// NOTE: The LZ4Frame spec allows each independent block to be compressed with the dictionary,
 /// but this entry supports a more limited scenario, where only the first block uses the
 /// dictionary. For larger inputs, consider `LZ4F_compressFrame_usingCDict()`.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_compressBegin_usingDict(
     ctx: LZ4FCompressionContext,
     dstBuffer: *mut c_void,
@@ -1681,7 +1681,7 @@ pub unsafe extern "C" fn LZ4F_compressBegin_usingDict(
 /// be created once and shared by multiple threads concurrently, since its usage is read-only.
 /// `dictBuffer` can be released after `LZ4F_CDict` creation, since its content is copied
 /// within the CDict.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_createCDict(
     dictBuffer: *const c_void,
     dictSize: size_t,
@@ -1699,7 +1699,7 @@ pub unsafe extern "C" fn LZ4F_createCDict(
 }
 
 /// Releases an `LZ4F_CDict` created by `LZ4F_createCDict()`. Does nothing if `cdict` is null.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_freeCDict(cdict: *mut LZ4FCDict) {
     if !cdict.is_null() {
         drop(Box::from_raw(cdict as *mut CDictCtx));
@@ -1714,7 +1714,7 @@ pub unsafe extern "C" fn LZ4F_freeCDict(cdict: *mut LZ4FCDict) {
 ///
 /// - return : number of bytes written into `dstBuffer` for the header, or an error code,
 ///   which can be tested using `LZ4F_isError()`.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_compressBegin_usingCDict(
     ctx: LZ4FCompressionContext,
     dstBuffer: *mut c_void,
@@ -1764,7 +1764,7 @@ pub unsafe extern "C" fn LZ4F_compressBegin_usingCDict(
 /// It also includes frame footer (ending + checksum), since it might be generated by
 /// `LZ4F_compressEnd()`. It does not include the frame header, as it was already generated
 /// by `LZ4F_compressBegin()`.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_compressBound(
     srcSize: size_t,
     preferencesPtr: *const LZ4FPreferences,
@@ -1804,7 +1804,7 @@ fn frame_bound(size: usize, prefs: FramePrefs, buffered: usize) -> usize {
 ///
 /// Note : this result is only usable with `LZ4F_compressFrame()`. It may also be relevant to
 /// `LZ4F_compressUpdate()` _only if_ no `flush()` operation is ever performed.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_compressFrameBound(
     srcSize: size_t,
     preferencesPtr: *const LZ4FPreferences,
@@ -1825,7 +1825,7 @@ pub unsafe extern "C" fn LZ4F_compressFrameBound(
 ///   set to default.
 /// - return : number of bytes written into `dstBuffer`, or an error code if it fails (can
 ///   be tested using `LZ4F_isError()`).
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_compressFrame(
     dstBuffer: *mut c_void,
     dstCapacity: size_t,
@@ -1868,7 +1868,7 @@ pub unsafe extern "C" fn LZ4F_compressFrame(
 ///
 /// Note: for larger inputs generating multiple independent blocks, this entry point uses
 /// the dictionary for each block.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_compressFrame_usingCDict(
     ctx: LZ4FCompressionContext,
     dstBuffer: *mut c_void,
@@ -1951,7 +1951,7 @@ pub unsafe extern "C" fn LZ4F_compressFrame_usingCDict(
 /// - return : number of bytes written into `dstBuffer` (it can be zero, meaning input data
 ///   was just buffered), or an error code if it fails (which can be tested using
 ///   `LZ4F_isError()`).
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_compressUpdate(
     ctx: LZ4FCompressionContext,
     dstBuffer: *mut u8,
@@ -2238,6 +2238,14 @@ fn compress_frame_update_blocks_flags<
     emit_partial: bool,
 ) -> size_t {
     let block_max = block_max_size(inner.prefs.block_size_id);
+    if !BLOCK_INDEPENDENT && inner.buffered_history {
+        // The dictionary was moved to tmpBuff, so a block read directly from
+        // the caller never follows it, wherever the caller's buffer sits.
+        inner.last_end = usize::MAX;
+        if let Some(stream) = &mut inner.fast {
+            stream.dict_ptr = usize::MAX - stream.dict_size as usize;
+        }
+    }
     let mut written = 0usize;
     let mut chunks = src.chunks_exact(block_max);
     for chunk in &mut chunks {
@@ -2289,7 +2297,7 @@ fn compress_frame_update_blocks_flags<
 /// - return : number of bytes written into `dstBuffer` (it can be zero, meaning input data
 ///   was just buffered), or an error code if it fails (which can be tested using
 ///   `LZ4F_isError()`).
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_uncompressedUpdate(
     ctx: LZ4FCompressionContext,
     dstBuffer: *mut c_void,
@@ -2328,7 +2336,7 @@ pub unsafe extern "C" fn LZ4F_uncompressedUpdate(
 ///
 /// Note : `LZ4F_flush()` is guaranteed to be successful when
 /// `dstCapacity >= LZ4F_compressBound(0, prefsPtr)`.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_flush(
     ctx: LZ4FCompressionContext,
     dstBuffer: *mut u8,
@@ -2374,7 +2382,7 @@ fn flush_pending(inner: &mut CompressionCtx, dst: &mut [u8]) -> usize {
 /// Note : `LZ4F_compressEnd()` is guaranteed to be successful when
 /// `dstCapacity >= LZ4F_compressBound(0, prefsPtr)`. A successful call makes `cctx` available
 /// again for another compression task.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_compressEnd(
     ctx: LZ4FCompressionContext,
     dstBuffer: *mut u8,
@@ -2413,7 +2421,7 @@ pub unsafe extern "C" fn LZ4F_compressEnd(
 /// `LZ4F_freeDecompressionContext()`; its result indicates current state of decompression
 /// context when being released. That is, it should be `== 0` if decompression has been
 /// completed fully and correctly.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_createDecompressionContext(
     ctx: &mut LZ4FDecompressionContext,
     version: c_uint,
@@ -2426,7 +2434,7 @@ pub unsafe extern "C" fn LZ4F_createDecompressionContext(
 }
 
 /// Releases an `LZ4F_dctx` previously created by `LZ4F_createDecompressionContext()`.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_freeDecompressionContext(
     ctx: LZ4FDecompressionContext,
 ) -> LZ4FErrorCode {
@@ -2439,7 +2447,7 @@ pub unsafe extern "C" fn LZ4F_freeDecompressionContext(
 
 /// Context size inspection (v1.10.1+). Returns the total memory footprint of the provided
 /// decompression context, or 0 if `ctx` is null.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_dctx_size(ctx: LZ4FDecompressionContext) -> size_t {
     if ctx.0.is_null() {
         return 0;
@@ -2484,7 +2492,7 @@ pub unsafe extern "C" fn LZ4F_dctx_size(ctx: LZ4FDecompressionContext) -> size_t
 ///          beginning safely.
 /// note 2 : frame parameters are *copied into* an already-allocated `LZ4F_frameInfo_t`
 ///          structure.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_getFrameInfo(
     ctx: LZ4FDecompressionContext,
     frameInfoPtr: *mut LZ4FFrameInfo,
@@ -2540,7 +2548,7 @@ pub unsafe extern "C" fn LZ4F_getFrameInfo(
 ///
 /// note : Frame header size is variable, but is guaranteed to be `>= LZ4F_HEADER_SIZE_MIN`
 /// bytes, and `<= LZ4F_HEADER_SIZE_MAX` bytes.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_headerSize(src: *const c_void, srcSize: size_t) -> size_t {
     if src.is_null() {
         return ERROR_SRC_PTR_WRONG;
@@ -2588,7 +2596,7 @@ pub unsafe extern "C" fn LZ4F_headerSize(src: *const c_void, srcSize: size_t) ->
 /// Warning: If you called `LZ4F_getFrameInfo()` beforehand, you must advance `srcBuffer`
 /// and decrease `*srcSizePtr` by the number of bytes it consumed (the frame header).
 /// Failing to do so can cause decompression failure or, worse, silent corruption.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_decompress(
     ctx: LZ4FDecompressionContext,
     dstBuffer: *mut u8,
@@ -2659,7 +2667,7 @@ pub(crate) unsafe fn frame_read_limit(ctx: LZ4FDecompressionContext, hint: usize
 /// `LZ4F_decompress_usingDict()` : stable since v1.10
 /// Same as `LZ4F_decompress()`, using a predefined dictionary. Dictionary is used "in place",
 /// without any preprocessing. It must remain accessible throughout the entire frame decoding.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_decompress_usingDict(
     ctx: LZ4FDecompressionContext,
     dstBuffer: *mut c_void,
@@ -2699,7 +2707,7 @@ pub unsafe extern "C" fn LZ4F_decompress_usingDict(
 /// necessary to reset it, before re-using it. This method can also be used to abruptly stop
 /// any unfinished decompression, and start a new one using same context resources. Always
 /// successful.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4F_resetDecompressionContext(ctx: LZ4FDecompressionContext) {
     if !ctx.0.is_null() {
         reset_decompression_ctx(&mut *(ctx.0 as *mut DecompressionCtx));
@@ -2711,7 +2719,7 @@ pub unsafe extern "C" fn LZ4F_resetDecompressionContext(ctx: LZ4FDecompressionCo
 /// A newly created state is automatically initialized. The same state can be
 /// re-used multiple times consecutively, starting each new stream of blocks
 /// with `LZ4_resetStream_fast()`. Release with `LZ4_freeStream()`.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_createStream() -> *mut LZ4StreamEncode {
     Box::into_raw(Box::<FastStream>::default()) as *mut LZ4StreamEncode
 }
@@ -2720,7 +2728,7 @@ pub unsafe extern "C" fn LZ4_createStream() -> *mut LZ4StreamEncode {
 /// `LZ4_createStream()`.
 ///
 /// Returns 0; passing NULL is safe and treated as a no-op.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_freeStream(stream: *mut LZ4StreamEncode) -> c_int {
     if !stream.is_null() {
         drop(Box::from_raw(stream as *mut FastStream));
@@ -2735,7 +2743,7 @@ pub unsafe extern "C" fn LZ4_freeStream(stream: *mut LZ4StreamEncode) -> c_int {
 /// as dictionary, with default acceleration. Returns the size of the
 /// compressed block, or 0 on error (typically, output does not fit into
 /// `dst`).
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compress_continue(
     stream: *mut LZ4StreamEncode,
     src: *const c_char,
@@ -2771,7 +2779,7 @@ pub unsafe extern "C" fn LZ4_compress_continue(
 ///
 /// Note 5: After an error, the stream status is undefined (invalid); it can
 /// only be reset or freed.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compress_fast_continue(
     stream: *mut LZ4StreamEncode,
     src: *const c_char,
@@ -2788,6 +2796,17 @@ pub unsafe extern "C" fn LZ4_compress_fast_continue(
     }
     let state = &mut *stream.cast::<FastStream>();
     let ctx = &mut state.active;
+    if srcSize == 0 {
+        // `LZ4_compress_generic()` returns before touching the stream, so a
+        // block in prefix mode keeps its history. Otherwise the (empty) source
+        // becomes the dictionary. `src_slice` does not carry the address.
+        if ctx.dict_ptr.wrapping_add(ctx.dict_size as usize) != src as usize {
+            ctx.dict_ptr = src as usize;
+            ctx.dict_size = 0;
+        }
+        *dst = 0;
+        return 1;
+    }
     if let Some(dict) = state.attached.take() {
         // Upstream selects prefix mode before looking for an attachment.
         if ctx.dict_ptr.wrapping_add(ctx.dict_size as usize) != src as usize {
@@ -2802,7 +2821,7 @@ pub unsafe extern "C" fn LZ4_compress_fast_continue(
 
 /// Deprecated wrapper for streaming compression with output size limit; use
 /// `LZ4_compress_fast_continue()` instead.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compress_limitedOutput_continue(
     stream: *mut LZ4StreamEncode,
     src: *const c_char,
@@ -2831,7 +2850,7 @@ pub unsafe extern "C" fn LZ4_compress_limitedOutput_continue(
 /// Note: it's only useful to call `LZ4_resetStream_fast()` in the context
 /// of streaming compression. The `*extState*` functions perform their own
 /// resets.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_resetStream_fast(stream: *mut LZ4StreamEncode) {
     if !stream.is_null() {
         let state = &mut *stream.cast::<FastStream>();
@@ -2851,7 +2870,7 @@ pub unsafe extern "C" fn LZ4_resetStream_fast(stream: *mut LZ4StreamEncode) {
 /// done with `LZ4_initStream()` or `LZ4_resetStream()`. Consider switching
 /// to `LZ4_initStream()`; `LZ4_resetStream()` will trigger deprecation
 /// warnings in a future version.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_resetStream(stream: *mut LZ4StreamEncode) {
     if !stream.is_null() {
         ptr::write(stream.cast::<FastStream>(), FastStream::default());
@@ -2870,7 +2889,7 @@ pub unsafe extern "C" fn LZ4_resetStream(stream: *mut LZ4StreamEncode) {
 /// Initialization fails (returns NULL) if size and alignment conditions are
 /// not respected. An `LZ4_stream_t` structure guarantees correct alignment
 /// and size.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_initStream(
     stateBuffer: *mut c_void,
     size: size_t,
@@ -2893,7 +2912,7 @@ pub unsafe extern "C" fn LZ4_initStream(
 ///
 /// Preserved for ABI compatibility. The `inputBuffer` argument is ignored;
 /// history is no longer tracked through this entry point.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_create(_inputBuffer: *mut c_char) -> *mut c_void {
     LZ4_createStream() as *mut c_void
 }
@@ -2901,7 +2920,7 @@ pub unsafe extern "C" fn LZ4_create(_inputBuffer: *mut c_char) -> *mut c_void {
 /// Deprecated: use `LZ4_createStream()` instead.
 ///
 /// Returns the size in bytes of an `LZ4_stream_t` state buffer.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub extern "C" fn LZ4_sizeofStreamState() -> c_int {
     LZ4_sizeofState()
 }
@@ -2910,7 +2929,7 @@ pub extern "C" fn LZ4_sizeofStreamState() -> c_int {
 ///
 /// Resets a user-provided state buffer; the `inputBuffer` argument is
 /// ignored. Returns 0 on success, non-zero if `state` is NULL.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_resetStreamState(
     state: *mut c_void,
     _inputBuffer: *mut c_char,
@@ -2922,7 +2941,7 @@ pub unsafe extern "C" fn LZ4_resetStreamState(
 ///
 /// Obsolete streaming helper preserved for ABI compatibility; returns a
 /// pointer to the dictionary tail when present, NULL otherwise.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_slideInputBuffer(state: *mut c_void) -> *mut c_char {
     if state.is_null() {
         return ptr::null_mut();
@@ -2938,7 +2957,7 @@ pub unsafe extern "C" fn LZ4_slideInputBuffer(state: *mut c_void) -> *mut c_char
 /// Attach a snapshot of a dictionary prepared by `LZ4_loadDict()` or
 /// `LZ4_loadDictSlow()` for the next compression call. Passing NULL cancels
 /// the pending attachment without resetting the working stream.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_attach_dictionary(
     workingStream: *mut LZ4StreamEncode,
     dictionaryStream: *const LZ4StreamEncode,
@@ -2968,7 +2987,7 @@ pub unsafe extern "C" fn LZ4_attach_dictionary(
 ///
 /// Returns the loaded dictionary size, in bytes (only the last 64 KB are
 /// loaded).
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_loadDict(
     stream: *mut LZ4StreamEncode,
     dictionary: *const c_char,
@@ -3007,7 +3026,7 @@ unsafe fn load_fast_dict(
 ///
 /// Returns the loaded dictionary size, in bytes (only the last 64 KB are
 /// loaded).
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_loadDictSlow(
     stream: *mut LZ4StreamEncode,
     dictionary: *const c_char,
@@ -3026,7 +3045,7 @@ pub unsafe extern "C" fn LZ4_loadDictSlow(
 ///
 /// Returns the saved dictionary size in bytes (necessarily <=
 /// `maxDictSize`), or 0 on error.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_saveDict(
     stream: *mut LZ4StreamEncode,
     safeBuffer: *mut c_char,
@@ -3054,7 +3073,7 @@ pub unsafe extern "C" fn LZ4_saveDict(
 /// be used multiple times consecutively, starting with
 /// `LZ4_resetStreamHC_fast()` to start a new stream of blocks. Release with
 /// `LZ4_freeStreamHC()`.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_createStreamHC() -> *mut LZ4StreamHC {
     Box::into_raw(Box::<HcStreamCtx>::default()) as *mut LZ4StreamHC
 }
@@ -3063,7 +3082,7 @@ pub unsafe extern "C" fn LZ4_createStreamHC() -> *mut LZ4StreamHC {
 /// `LZ4_createStreamHC()`.
 ///
 /// Returns 0; passing NULL is safe and treated as a no-op.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_freeStreamHC(stream: *mut LZ4StreamHC) -> c_int {
     if !stream.is_null() {
         drop(Box::from_raw(stream as *mut HcStreamCtx));
@@ -3317,7 +3336,7 @@ impl HcStreamCtx {
 /// A stream that was last used in a compression call that returned an
 /// error may be passed to this function; however, it will be fully reset,
 /// which will clear any existing history and settings.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_resetStreamHC_fast(stream: *mut LZ4StreamHC, compressionLevel: c_int) {
     if !stream.is_null() {
         (*(stream as *mut HcStreamCtx)).reset_fast(compressionLevel);
@@ -3333,7 +3352,7 @@ pub unsafe extern "C" fn LZ4_resetStreamHC_fast(stream: *mut LZ4StreamHC, compre
 /// to initialize a memory segment containing arbitrary garbage data. It is
 /// recommended to switch to `LZ4_initStreamHC()`; `LZ4_resetStreamHC()`
 /// will generate deprecation warnings in a future version.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_resetStreamHC(stream: *mut LZ4StreamHC, compressionLevel: c_int) {
     if LZ4_initStreamHC(stream as *mut c_void, LZ4_sizeofStreamStateHC() as size_t).is_null() {
         return;
@@ -3346,7 +3365,7 @@ pub unsafe extern "C" fn LZ4_resetStreamHC(stream: *mut LZ4StreamHC, compression
 /// Required before first use of a statically allocated `LZ4_streamHC_t`.
 /// Returns NULL if size or alignment requirements are not met. Before
 /// v1.9.0, use `LZ4_resetStreamHC()` instead.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_initStreamHC(buffer: *mut c_void, size: size_t) -> *mut LZ4StreamHC {
     if buffer.is_null() {
         return ptr::null_mut();
@@ -3365,7 +3384,7 @@ pub unsafe extern "C" fn LZ4_initStreamHC(buffer: *mut c_void, size: size_t) -> 
 
 /// Change compression level between successive invocations of
 /// `LZ4_compress_HC_continue*()` for dynamic adaptation.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_setCompressionLevel(
     stream: *mut LZ4StreamHC,
     compressionLevel: c_int,
@@ -3379,7 +3398,7 @@ pub unsafe extern "C" fn LZ4_setCompressionLevel(
 /// ratio.
 ///
 /// Only applicable to compression levels >= `LZ4HC_CLEVEL_OPT_MIN`.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_favorDecompressionSpeed(stream: *mut LZ4StreamHC, favor: c_int) {
     if !stream.is_null() {
         (*(stream as *mut HcStreamCtx)).favor_dec_speed = favor != 0;
@@ -3405,7 +3424,7 @@ pub unsafe extern "C" fn LZ4_favorDecompressionSpeed(stream: *mut LZ4StreamHC, f
 /// association. The dictionary stream (and source buffer) must remain
 /// in-place / accessible / unchanged through the lifetime of the stream
 /// session.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_attach_HC_dictionary(
     working_stream: *mut LZ4StreamHC,
     dictionary_stream: *const LZ4StreamHC,
@@ -3439,7 +3458,7 @@ pub unsafe extern "C" fn LZ4_attach_HC_dictionary(
 /// Note: In order for `LZ4_loadDictHC()` to create the correct data
 /// structures, it is essential to set the compression level _before_
 /// loading the dictionary. Only the last 64 KB of the dictionary are kept.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_loadDictHC(
     stream: *mut LZ4StreamHC,
     dictionary: *const c_char,
@@ -3474,7 +3493,7 @@ pub unsafe extern "C" fn LZ4_loadDictHC(
 /// 64 KB)). This function is always successful and expects its arguments to
 /// be valid. Note that `(NULL, 0)` is valid but `(NULL, !0)` is not, and
 /// will result in a segfault (or assertion failure).
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_saveDictHC(
     stream: *mut LZ4StreamHC,
     safeBuffer: *mut c_char,
@@ -3537,7 +3556,7 @@ pub unsafe extern "C" fn LZ4_saveDictHC(
 /// the state must be reset; the API does not guarantee recovery.
 /// To ensure success when `dst` cannot be sized to `LZ4_compressBound()`,
 /// consider using `LZ4_compress_HC_continue_destSize()`.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compress_HC_continue(
     stream: *mut LZ4StreamHC,
     src: *const c_char,
@@ -3595,7 +3614,7 @@ fn compress_hc_stream_block(
 /// `targetDstSize`), or 0 if compression fails. On success `*srcSizePtr` is
 /// updated to indicate how many bytes were read from `src`. Note that this
 /// function may not consume the entire input.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compress_HC_continue_destSize(
     stream: *mut LZ4StreamHC,
     src: *const c_char,
@@ -3644,7 +3663,7 @@ pub unsafe extern "C" fn LZ4_compress_HC_continue_destSize(
 ///
 /// Compresses one block using HC streaming with `dst` capacity implicitly
 /// set to `LZ4_compressBound(srcSize)`.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compressHC_continue(
     stream: *mut LZ4StreamHC,
     src: *const c_char,
@@ -3658,7 +3677,7 @@ pub unsafe extern "C" fn LZ4_compressHC_continue(
 ///
 /// Compresses one block using HC streaming, with an explicit output size
 /// limit.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compressHC_limitedOutput_continue(
     stream: *mut LZ4StreamHC,
     src: *const c_char,
@@ -3677,7 +3696,7 @@ pub unsafe extern "C" fn LZ4_compressHC_limitedOutput_continue(
 /// Like upstream, this calls straight into the HC compressor without the
 /// contiguity check of `LZ4_compress_HC_continue()`: `src` is presumed to
 /// directly follow the previous block.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compressHC2_continue(
     stream: *mut c_void,
     src: *const c_char,
@@ -3707,7 +3726,7 @@ pub unsafe extern "C" fn LZ4_compressHC2_continue(
 ///
 /// Compresses one block using HC streaming with an explicit compression
 /// level and an output size limit. See `LZ4_compressHC2_continue()`.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_compressHC2_limitedOutput_continue(
     stream: *mut c_void,
     src: *const c_char,
@@ -3733,7 +3752,7 @@ pub unsafe extern "C" fn LZ4_compressHC2_limitedOutput_continue(
 /// Deprecated: use `LZ4_createStreamHC()` instead.
 ///
 /// Returns the size in bytes of an `LZ4_streamHC_t` state buffer.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub extern "C" fn LZ4_sizeofStreamStateHC() -> c_int {
     LZ4_sizeofStateHC()
 }
@@ -3741,7 +3760,7 @@ pub extern "C" fn LZ4_sizeofStreamStateHC() -> c_int {
 /// Deprecated: use `LZ4_createStreamHC()` instead.
 ///
 /// Obsolete HC streaming constructor; the window starts at `inputBuffer`.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_createHC(inputBuffer: *const c_char) -> *mut c_void {
     let stream = LZ4_createStreamHC();
     (*(stream as *mut HcStreamCtx)).init_internal(inputBuffer as usize);
@@ -3749,7 +3768,7 @@ pub unsafe extern "C" fn LZ4_createHC(inputBuffer: *const c_char) -> *mut c_void
 }
 
 /// Deprecated: use `LZ4_freeStreamHC()` instead.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_freeHC(stream: *mut c_void) -> c_int {
     LZ4_freeStreamHC(stream as *mut LZ4StreamHC)
 }
@@ -3762,7 +3781,7 @@ pub unsafe extern "C" fn LZ4_freeHC(stream: *mut c_void) -> c_int {
 /// caller's own memory, never stream-internal storage), then performs
 /// `LZ4_resetStreamHC_fast()`. As noted in upstream, this truncates the
 /// history of the stream rather than preserving a window-sized chunk.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_slideInputBufferHC(stream: *mut c_void) -> *mut c_char {
     if stream.is_null() {
         return ptr::null_mut();
@@ -3778,7 +3797,7 @@ pub unsafe extern "C" fn LZ4_slideInputBufferHC(stream: *mut c_void) -> *mut c_c
 ///
 /// Initializes a user-provided HC state buffer with its window starting at
 /// `inputBuffer`. Returns 0 on success, non-zero on failure.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_resetStreamStateHC(
     state: *mut c_void,
     inputBuffer: *mut c_char,
@@ -3795,7 +3814,7 @@ pub unsafe extern "C" fn LZ4_resetStreamStateHC(
 ///
 /// A tracking context can be re-used multiple times. Release with
 /// `LZ4_freeStreamDecode()`.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_createStreamDecode() -> *mut LZ4StreamDecode {
     Box::into_raw(Box::<DecodeStreamCtx>::default()) as *mut LZ4StreamDecode
 }
@@ -3804,7 +3823,7 @@ pub unsafe extern "C" fn LZ4_createStreamDecode() -> *mut LZ4StreamDecode {
 /// `LZ4_createStreamDecode()`.
 ///
 /// Returns 0; passing NULL is safe and treated as a no-op.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_freeStreamDecode(stream: *mut LZ4StreamDecode) -> c_int {
     if !stream.is_null() {
         drop(Box::from_raw(stream as *mut DecodeStreamCtx));
@@ -3821,7 +3840,7 @@ pub unsafe extern "C" fn LZ4_freeStreamDecode(stream: *mut LZ4StreamDecode) -> c
 /// accessible and unmodified during the next decompression.
 ///
 /// Returns 1 if OK, 0 if error.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_setStreamDecode(
     stream: *mut LZ4StreamDecode,
     dictionary: *const c_char,
@@ -3866,7 +3885,7 @@ pub unsafe extern "C" fn LZ4_setStreamDecode(
 /// buffer arrangements. Whenever these conditions cannot be met, save the
 /// last 64 KB of decoded data into a safe buffer and pass it to
 /// `LZ4_setStreamDecode()` before decompressing the next block.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi", no_mangle)]
 pub unsafe extern "C" fn LZ4_decompress_safe_continue(
     stream: *mut LZ4StreamDecode,
     src: *const c_char,
@@ -5253,7 +5272,8 @@ fn compress_block_hc_with_dict_generic(
 ) -> Option<(usize, usize)> {
     let dict_keep = cmp::min(dict.len(), LZ4_DISTANCE_MAX);
     let dict = &dict[dict.len() - dict_keep..];
-    if dict.is_empty() || src.len() < MFLIMIT + 1 {
+    let level = normalize_hc_level(compression_level);
+    if dict.is_empty() || src.len() < MFLIMIT + usize::from(level < 10) {
         return compress_block_hc_generic(src, dst, compression_level, favor_dec_speed, fill);
     }
     if dst.is_empty() {
@@ -5264,7 +5284,6 @@ fn compress_block_hc_with_dict_generic(
     full.extend_from_slice(dict);
     full.extend_from_slice(src);
     let base = dict.len();
-    let level = normalize_hc_level(compression_level);
     if level <= 2 {
         return compress_block_lz4mid_with_base(&full, dst, base, fill);
     }
@@ -5325,8 +5344,10 @@ fn compress_block_hc_optimal_impl<
     prefix: HcPrefix<'_>,
     fill: bool,
 ) -> Option<(usize, usize)> {
+    // Unlike the other parsers, `LZ4HC_compress_optimal()` has no
+    // `LZ4_minLength` check: a 12-byte block still searches one position.
     let src_len = full.len().checked_sub(base)?;
-    if src_len < MFLIMIT + 1 {
+    if src_len < MFLIMIT {
         return hc_last_literals(full, dst, base, base, 0, fill);
     }
 
@@ -5982,11 +6003,9 @@ fn find_hc_wider_match<
             // `match_candidate + 4 <= base` when the candidate is inside the
             // dict; candidates at or past `base` are always fine (upstream's
             // U32 wrap produces a value >= 3 in that case).
-            let protect_dict_end = prefix_base == 0
-                || match_candidate >= prefix_base
-                || match_candidate + MINMATCH <= prefix_base;
+            let protect_dict_end = |pos: usize| pos >= prefix_base || pos + MINMATCH <= prefix_base;
             let lowest = HcTables::to_phys(lowest_log);
-            if protect_dict_end
+            if protect_dict_end(match_candidate)
                 && match_candidate >= lowest
                 && match_candidate + MINMATCH <= src.len()
                 && read_u32_ptr(unsafe { src.as_ptr().add(match_candidate) }) == pattern
@@ -6006,23 +6025,20 @@ fn find_hc_wider_match<
                 let current_segment_len = back + forward;
                 let adjusted_to_segment_end =
                     current_segment_len >= src_pattern_len && forward <= src_pattern_len;
-                let mut next_candidate = if adjusted_to_segment_end {
+                // Either way `next_candidate <= match_candidate < candidate`,
+                // and not below `lowest`, because `back` is clamped to it.
+                let next_candidate = if adjusted_to_segment_end {
                     match_candidate + forward - src_pattern_len
                 } else {
-                    match_candidate.saturating_sub(back)
+                    match_candidate - back
                 };
-                if next_candidate < lowest {
-                    next_candidate = lowest;
+                if !protect_dict_end(next_candidate) {
+                    // Only possible when the segment started in the prefix.
+                    candidate_log = HcTables::to_log(prefix_base);
+                    continue;
                 }
-                if adjusted_to_segment_end {
-                    if next_candidate < candidate {
-                        candidate_log = HcTables::to_log(next_candidate);
-                        continue;
-                    }
-                } else if low_limit == ip
-                    && next_candidate < ip
-                    && ip - next_candidate <= LZ4_DISTANCE_MAX
-                {
+                candidate_log = HcTables::to_log(next_candidate);
+                if !adjusted_to_segment_end && low_limit == ip {
                     let max_len = cmp::min(current_segment_len, src_pattern_len);
                     if max_len > best.len {
                         best = HcMatch {
@@ -6031,22 +6047,10 @@ fn find_hc_wider_match<
                             off: ip - next_candidate,
                         };
                     }
-                    if next_candidate < candidate {
-                        let after_pattern = table.previous(next_candidate);
-                        candidate_log =
-                            if after_pattern != usize::MAX && after_pattern < next_candidate {
-                                HcTables::to_log(after_pattern)
-                            } else {
-                                HcTables::to_log(next_candidate)
-                            };
-                        continue;
-                    }
+                    let dist = unsafe { *chain_ptr.add(next_candidate & LZ4_DISTANCE_MAX) };
+                    candidate_log = candidate_log.wrapping_sub(dist as u32);
                 }
-
-                if next_candidate < candidate {
-                    candidate_log = HcTables::to_log(next_candidate);
-                    continue;
-                }
+                continue;
             }
         }
 
@@ -6508,9 +6512,32 @@ unsafe fn memcpy_using_offset_base(
     wild_copy_8(dst_ptr, src_ptr, dst_end);
 }
 
+/// Matches longer than this are copied by `copy_long_match`.
+const LONG_MATCH: usize = 64;
+
+/// Copy exactly `length` match bytes, doubling the repeated part each step.
+///
+/// Upstream copies long overlapping matches in 8-byte stripes. The bytes are
+/// the same, but this is several times faster on long runs.
+///
+/// # Safety
+/// `offset` must not be 0, `dst - offset .. dst` must be readable and
+/// `dst[..length]` writable, in one allocation.
+#[inline(never)]
+unsafe fn copy_long_match(dst: *mut u8, offset: usize, length: usize) {
+    let src = dst.sub(offset);
+    let mut done = 0;
+    while done < length {
+        let n = cmp::min(offset + done, length - done);
+        ptr::copy_nonoverlapping(src, dst.add(done), n);
+        done += n;
+    }
+}
+
 /// Match copy for `offset < 16` in the fast decode loop.
 ///
-/// Mirrors upstream `LZ4_memcpy_using_offset` (lz4.c:531).
+/// Mirrors upstream `LZ4_memcpy_using_offset` (lz4.c:531), apart from the
+/// long-match shortcut.
 #[inline(always)]
 unsafe fn memcpy_using_offset(
     mut dst_ptr: *mut u8,
@@ -6518,6 +6545,10 @@ unsafe fn memcpy_using_offset(
     dst_end: *mut u8,
     offset: usize,
 ) {
+    let length = dst_end.offset_from(dst_ptr) as usize;
+    if length > LONG_MATCH && offset != 0 {
+        return copy_long_match(dst_ptr, offset, length);
+    }
     let v: [u8; 8] = match offset {
         1 => [*src_ptr; 8],
         2 => {
@@ -6931,6 +6962,15 @@ unsafe fn decompress_generic<const PARTIAL: bool, const EXT_DICT: bool>(
 
         // Copy match within block.
         let cpy = op.saturating_add(length);
+        if !PARTIAL && length > LONG_MATCH && offset != 0 {
+            if cpy.saturating_add(LAST_LITERALS) > oend {
+                // Last LASTLITERALS bytes must be literals (uncompressed).
+                output_error!();
+            }
+            copy_long_match(dst.add(op), offset, length);
+            op = cpy;
+            continue;
+        }
         let mut m = dst.add(op).sub(offset) as *const u8;
 
         if PARTIAL && cpy.saturating_add(MATCH_SAFEGUARD_DISTANCE) > oend {
@@ -7584,12 +7624,12 @@ fn decode_frame_cblock(
     let mut block_len = ctx.tmp_in_target;
     if ctx.block_checksum {
         block_len -= 4;
-        ctx.tmp_in_target = block_len;
         let read_crc = read_le32(&block[block_len..]);
         let calc_crc = xxhash32(&block[..block_len], 0);
         if read_crc != calc_crc {
             return Err(ERROR_BLOCK_CHECKSUM_INVALID);
         }
+        ctx.tmp_in_target = block_len;
     }
     let block = &block[..block_len];
     let max_block = ctx.max_block;
@@ -8298,6 +8338,151 @@ mod tests {
             assert_eq!(LZ4_saveDict(stream, saved.as_mut_ptr().cast(), 200), 200);
             assert_eq!(saved, input);
             LZ4_freeStream(stream);
+        }
+    }
+
+    #[test]
+    fn overlapping_matches_around_the_long_copy_threshold() {
+        fn push_len(block: &mut Vec<u8>, mut len: usize) {
+            while len >= 255 {
+                block.push(255);
+                len -= 255;
+            }
+            block.push(len as u8);
+        }
+        fn push_literals(block: &mut Vec<u8>, literals: &[u8], match_code: usize) {
+            block.push((literals.len().min(15) << 4) as u8 | match_code.min(15) as u8);
+            if literals.len() >= 15 {
+                push_len(block, literals.len() - 15);
+            }
+            block.extend_from_slice(literals);
+        }
+
+        let literals: Vec<u8> = (0..200u8).map(|i| i.wrapping_mul(37) ^ 0x5A).collect();
+        for offset in 1..=64usize {
+            for length in (LONG_MATCH - 6..=LONG_MATCH + 9).chain([128, 1000]) {
+                // The match ends 0 to 12 bytes before the end of the block,
+                // or far enough from it to be copied by the fast loop.
+                for tail in (0..=12).chain([80, 150]) {
+                    let mut block = Vec::new();
+                    push_literals(&mut block, &literals[..offset], length - MINMATCH);
+                    block.extend_from_slice(&(offset as u16).to_le_bytes());
+                    push_len(&mut block, length - MINMATCH - 15);
+                    push_literals(&mut block, &literals[literals.len() - tail..], 0);
+
+                    let mut expected = literals[..offset].to_vec();
+                    for i in 0..length {
+                        expected.push(expected[i]);
+                    }
+                    let match_end = expected.len();
+                    expected.extend_from_slice(&literals[literals.len() - tail..]);
+
+                    // 16 guard bytes on both sides of the output.
+                    let n = expected.len();
+                    let mut out = vec![0xA5u8; n + 32];
+                    let result = unsafe {
+                        LZ4_decompress_safe(
+                            block.as_ptr().cast(),
+                            out[16..].as_mut_ptr().cast(),
+                            block.len() as c_int,
+                            n as c_int,
+                        )
+                    };
+                    let case = format!("offset {offset} length {length} tail {tail}");
+                    assert!(out[..16].iter().all(|&b| b == 0xA5), "{case}");
+                    assert!(out[16 + n..].iter().all(|&b| b == 0xA5), "{case}");
+                    if tail < LAST_LITERALS {
+                        assert!(result < 0, "{case}");
+                        continue;
+                    }
+                    assert_eq!(result, n as c_int, "{case}");
+                    assert_eq!(out[16..16 + n], expected[..], "{case}");
+
+                    // The same match reaching back into a contiguous prefix.
+                    let skip = 1 + usize::from(offset >= 15) + offset;
+                    let mut block = block[skip..].to_vec();
+                    block.insert(0, 15);
+                    out[16 + offset..].fill(0xA5);
+                    let result = unsafe {
+                        let base = out.as_mut_ptr().add(16);
+                        LZ4_decompress_safe_usingDict(
+                            block.as_ptr().cast(),
+                            base.add(offset).cast(),
+                            block.len() as c_int,
+                            (n - offset) as c_int,
+                            base.cast(),
+                            offset as c_int,
+                        )
+                    };
+                    assert_eq!(result, (n - offset) as c_int, "{case}");
+                    assert_eq!(out[16..16 + n], expected[..], "{case}");
+                    assert!(out[16 + n..].iter().all(|&b| b == 0xA5), "{case}");
+
+                    // Stop inside the match.
+                    let target = match_end - offset - 3;
+                    let mut out = vec![0xA5u8; offset + target + 16];
+                    out[..offset].copy_from_slice(&expected[..offset]);
+                    let result = unsafe {
+                        let base = out.as_mut_ptr();
+                        LZ4_decompress_safe_partial_usingDict(
+                            block.as_ptr().cast(),
+                            base.add(offset).cast(),
+                            block.len() as c_int,
+                            target as c_int,
+                            target as c_int,
+                            base.cast(),
+                            offset as c_int,
+                        )
+                    };
+                    assert_eq!(result, target as c_int, "{case}");
+                    assert_eq!(
+                        out[..offset + target],
+                        expected[..offset + target],
+                        "{case}"
+                    );
+                    assert!(out[offset + target..].iter().all(|&b| b == 0xA5), "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_block_keeps_contiguous_fast_history() {
+        // Incompressible first half, repeated as the second block.
+        let mut data: Vec<u8> = (0..500u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        data.extend_from_within(..);
+        let mut out = [0u8; 600];
+        unsafe {
+            let stream = LZ4_createStream();
+            let src = data.as_ptr().cast::<c_char>();
+            let dst = out.as_mut_ptr().cast::<c_char>();
+            assert!(LZ4_compress_fast_continue(stream, src, dst, 500, 600, 1) > 400);
+            assert_eq!(
+                LZ4_compress_fast_continue(stream, src.add(500), dst, 0, 600, 1),
+                1
+            );
+            assert!(LZ4_compress_fast_continue(stream, src.add(500), dst, 500, 600, 1) < 100);
+            LZ4_freeStream(stream);
+        }
+    }
+
+    #[test]
+    fn optimal_parser_searches_twelve_byte_blocks() {
+        let dict = *b"abcdefghijklabcdefghijkl";
+        let block = *b"abcdefghijkl";
+        for (level, len) in [(9, 13), (10, 9), (12, 9)] {
+            let mut out = [0u8; 32];
+            unsafe {
+                let stream = LZ4_createStreamHC();
+                LZ4_resetStreamHC_fast(stream, level);
+                LZ4_loadDictHC(stream, dict.as_ptr().cast(), 24);
+                let dst = out.as_mut_ptr().cast();
+                let n = LZ4_compress_HC_continue(stream, block.as_ptr().cast(), dst, 12, 32);
+                LZ4_freeStreamHC(stream);
+                assert_eq!(n, len, "level {level}");
+            }
         }
     }
 

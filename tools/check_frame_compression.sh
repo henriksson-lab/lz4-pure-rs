@@ -6,7 +6,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 lib=upstream/lz4/lib
 cc -O2 -fPIC -shared -I"$lib" "$lib"/{lz4,lz4hc,lz4frame,xxhash}.c -o "$work/reference.so"
-cargo rustc --release --lib --crate-type staticlib
+cargo rustc --release --lib --features c-abi --crate-type staticlib
 for suite in frame stream; do
     driver="tools/upstream_${suite}_compress_audit.c"
     cc -O2 -I"$lib" "$driver" "$work/reference.so" -o "$work/reference"
