@@ -4,10 +4,13 @@
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::needless_range_loop)]
 
-pub use libc::{c_char, c_int, c_uint, c_ulonglong, c_void, size_t};
+pub use core::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void};
 use std::cmp;
 use std::ptr;
 use std::slice;
+
+/// C `size_t`. The `libc` crate does not define it for `wasm32-unknown-unknown`.
+pub type size_t = usize;
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
