@@ -5937,7 +5937,8 @@ fn find_hc_wider_match<
             if passes_filter && read_u32_ptr(unsafe { src_ptr.add(candidate) }) == pattern {
                 let forward =
                     MINMATCH + count_match(src, ip + MINMATCH, candidate + MINMATCH, match_limit);
-                let back_limit = if candidate >= prefix_base {
+                // Without a dictionary this is what `count_back` does anyway.
+                let back_limit = if prefix_base != 0 && candidate >= prefix_base {
                     low_limit.max(ip.saturating_sub(candidate - prefix_base))
                 } else {
                     low_limit
