@@ -94,10 +94,8 @@ pub struct LZ4FPreferences {
     pub compression_level: c_uint,
     pub auto_flush: c_uint,
     pub favor_dec_speed: c_uint,
-    /// 0: compress the frame as one stream. Otherwise, a frame with linked
-    /// blocks is cut into jobs, as the multi-threaded C library does. The
-    /// output is the same for any other value. This implementation starts no
-    /// threads, see [`LZ4F_getMaxNbWorkers`].
+    /// Zero compresses on the caller. Positive values request up to this
+    /// many workers. Job boundaries are independent of the worker count.
     pub nb_workers: c_uint,
     pub reserved: [c_uint; 2],
 }
@@ -285,10 +283,8 @@ struct FramePrefs {
 }
 
 impl FramePrefs {
-    /// `LZ4F_mtEligible()` of a C library without threads: only the output of
-    /// linked blocks depends on jobs.
     fn cut_into_jobs(&self) -> bool {
-        self.nb_workers != 0 && !self.block_independent
+        self.nb_workers != 0 && (!self.block_independent || LZ4F_getMaxNbWorkers() != 0)
     }
 }
 
@@ -1665,11 +1661,16 @@ pub extern "C" fn LZ4F_getBlockSize(blockSizeID: c_uint) -> size_t {
 }
 
 /// `LZ4F_getMaxNbWorkers()` : v1.11.0+
-/// The maximum number of threads a compression context can employ. Always 0: like the C library
-/// built without threads, this implementation compresses in the thread of the caller.
+/// Maximum worker count, or zero on threadless targets.
 #[cfg_attr(feature = "c-abi", no_mangle)]
 pub extern "C" fn LZ4F_getMaxNbWorkers() -> c_uint {
-    0
+    if cfg!(target_family = "wasm") {
+        0
+    } else if usize::BITS >= 64 {
+        1024
+    } else {
+        128
+    }
 }
 
 /// `LZ4F_createCompressionContext()` :
@@ -1721,9 +1722,10 @@ pub unsafe extern "C" fn LZ4F_cctx_size(ctx: LZ4FCompressionContext) -> size_t {
                 .as_deref()
                 .map_or(0, std::mem::size_of_val)
             + inner.stream.hc.as_deref().map_or(0, std::mem::size_of_val)
-            + inner.jobs.as_ref().map_or(0, |jobs| {
-                std::mem::size_of_val(&**jobs) + jobs.input.capacity() + jobs.output.capacity()
-            })
+            + inner
+                .jobs
+                .as_ref()
+                .map_or(0, |jobs| jobs.size(&inner.prefs))
     }
 }
 
@@ -5592,21 +5594,8 @@ struct CompressionCtx {
     jobs: Option<Box<FrameJobs>>,
 }
 
-/// Input of a frame with `nbWorkers >= 1` and linked blocks. It is cut into
-/// jobs, which restart the stream with the previous 64 KB as dictionary, so
-/// that they could run in parallel. The output only depends on the content and
-/// the flush points. As in the C library built without threads, the caller's
-/// thread runs one job at a time.
-struct FrameJobs {
-    job_size: usize,
-    /// Up to 64 KB of history, then the content of the job.
-    input: Vec<u8>,
-    prefix: usize,
-    raw: bool,
-    /// Output of the last job, until it is emitted.
-    output: Vec<u8>,
-    emitted: usize,
-}
+mod jobs;
+use jobs::FrameJobs;
 
 /// Jobs define the output, so this size must not change.
 pub const LZ4F_MT_JOBSIZE: usize = 512 * 1024;
@@ -5614,67 +5603,6 @@ pub const LZ4F_MT_JOBSIZE: usize = 512 * 1024;
 /// `LZ4F_mtJobSize()`: a whole number of blocks.
 fn frame_job_size(block_size: usize) -> usize {
     cmp::max(block_size, LZ4F_MT_JOBSIZE)
-}
-
-impl FrameJobs {
-    fn new(block_size: usize) -> Self {
-        Self {
-            job_size: frame_job_size(block_size),
-            input: Vec::new(),
-            prefix: 0,
-            raw: false,
-            output: Vec::new(),
-            emitted: 0,
-        }
-    }
-
-    fn content_size(&self) -> usize {
-        self.input.len() - self.prefix
-    }
-
-    /// `LZ4F_compressJob()`. Leaves the history of the next job in `input`.
-    fn run(&mut self, stream: &mut FrameStream, prefs: &FramePrefs, dict: Option<&CDictCtx>) {
-        debug_assert!(self.output.is_empty());
-        let (history, content) = self.input.split_at(self.prefix);
-        if !self.raw {
-            if history.is_empty() {
-                stream.start(prefs, dict, None);
-            } else {
-                stream.start(prefs, None, Some(history));
-            }
-        }
-        let block_size = block_max_size(prefs.block_size_id);
-        self.output
-            .resize(blocks_bound(content.len(), block_size, prefs), 0);
-        let written = make_blocks(&mut self.output, content, block_size, prefs, |src, dst| {
-            if self.raw {
-                None
-            } else {
-                stream.compress(prefs, dict, src, dst)
-            }
-        })
-        .expect("output buffer of a job has its worst case size");
-        self.output.truncate(written);
-        let keep = cmp::min(self.input.len(), LZ4_HISTORY_MAX);
-        self.input.drain(..self.input.len() - keep);
-        self.prefix = keep;
-    }
-
-    /// Move as much of the output as fits into `dst`. Returns its size.
-    fn emit(&mut self, dst: &mut [u8]) -> usize {
-        let n = cmp::min(self.output.len() - self.emitted, dst.len());
-        dst[..n].copy_from_slice(&self.output[self.emitted..][..n]);
-        self.emitted += n;
-        if self.emitted == self.output.len() {
-            self.output.clear();
-            self.emitted = 0;
-        }
-        n
-    }
-
-    fn pending(&self) -> usize {
-        self.output.len() - self.emitted
-    }
 }
 
 /// `LZ4F_blocksBound()`: worst case size of `make_blocks()`.
@@ -5796,10 +5724,9 @@ impl CompressionCtx {
         self.tmp_in = 0;
         self.tmp_in_size = 0;
         let linked = !prefs.block_independent;
-        let block_size = block_max_size(prefs.block_size_id);
         self.jobs = prefs
             .cut_into_jobs()
-            .then(|| Box::new(FrameJobs::new(block_size)));
+            .then(|| Box::new(FrameJobs::new(&prefs)));
 
         let mut history = raw_dict.map(|dict| &dict[dict.len().saturating_sub(LZ4_HISTORY_MAX)..]);
         if let Some(dict) = history {
@@ -5908,8 +5835,16 @@ impl CompressionCtx {
         if self.stage != CStage::Active {
             return Err(ERROR_COMPRESSION_STATE_UNINITIALIZED);
         }
-        let result = if self.jobs.is_some() {
-            self.update_jobs(dst, src, raw)
+        let result = if let Some(jobs) = &mut self.jobs {
+            self.flush_stage = FlushStage::None;
+            jobs.update(
+                &mut self.stream,
+                &self.prefs,
+                self.dict.as_ref(),
+                dst,
+                src,
+                raw,
+            )
         } else {
             self.update_blocks(dst, src, stable_src, raw)
         };
@@ -5918,45 +5853,6 @@ impl CompressionCtx {
         }
         self.total_input = self.total_input.saturating_add(src.len() as u64);
         result.map_err(|error| self.invalidate(error))
-    }
-
-    /// `LZ4F_mt_update()`.
-    fn update_jobs(&mut self, dst: &mut [u8], mut src: &[u8], raw: bool) -> Result<usize, usize> {
-        let dict = self.dict.as_deref();
-        let Some(jobs) = &mut self.jobs else {
-            return Ok(0);
-        };
-        // An incomplete flush ends here: the rest is emitted as usual.
-        self.flush_stage = FlushStage::None;
-        let mut pos = 0;
-        if jobs.content_size() > 0 && jobs.raw != raw {
-            jobs.run(&mut self.stream, &self.prefs, dict);
-        }
-        while !src.is_empty() {
-            if jobs.content_size() == 0 {
-                // Starting a job requires the output of the last one.
-                if jobs.pending() > dst.len() - pos {
-                    return Err(ERROR_DST_TOO_SMALL);
-                }
-                pos += jobs.emit(&mut dst[pos..]);
-                jobs.raw = raw;
-            }
-            let n = cmp::min(jobs.job_size - jobs.content_size(), src.len());
-            jobs.input.extend_from_slice(&src[..n]);
-            src = &src[n..];
-            if jobs.content_size() == jobs.job_size {
-                jobs.run(&mut self.stream, &self.prefs, dict);
-            }
-        }
-        if self.prefs.auto_flush && jobs.content_size() > 0 {
-            jobs.run(&mut self.stream, &self.prefs, dict);
-        }
-        if jobs.pending() <= dst.len() - pos {
-            pos += jobs.emit(&mut dst[pos..]);
-        } else if self.prefs.auto_flush {
-            return Err(ERROR_DST_TOO_SMALL);
-        }
-        Ok(pos)
     }
 
     /// `LZ4F_st_update()`: complete the buffered block, compress full blocks
@@ -6075,10 +5971,7 @@ impl CompressionCtx {
     fn flush_point(&mut self, dst: &mut [u8]) -> Result<usize, usize> {
         let mut written = 0;
         if let Some(jobs) = &mut self.jobs {
-            if jobs.content_size() > 0 {
-                // A job only starts once the output of the last one is gone.
-                jobs.run(&mut self.stream, &self.prefs, self.dict.as_deref());
-            }
+            jobs.submit(&mut self.stream, &self.prefs, self.dict.as_ref(), true)?;
         } else if self.tmp_in_size > 0 {
             let worst = blocks_bound(self.tmp_in_size, self.tmp_in_size, &self.prefs);
             if dst.len() >= worst {
@@ -6097,18 +5990,18 @@ impl CompressionCtx {
     }
 
     /// `LZ4F_emitPending()`: as much as fits.
-    fn emit_pending(&mut self, dst: &mut [u8]) -> usize {
+    fn emit_pending(&mut self, dst: &mut [u8]) -> Result<usize, usize> {
         let mut pos = self.copy_pending(dst);
         if let Some(jobs) = &mut self.jobs {
             if self.stage_buff.len() == self.pending_pos {
-                pos += jobs.emit(&mut dst[pos..]);
+                pos += jobs.emit(&mut dst[pos..], true, true)?;
             }
         }
-        pos
+        Ok(pos)
     }
 
     fn output_pending(&self) -> bool {
-        self.pending() > 0 || self.jobs.as_ref().is_some_and(|jobs| jobs.pending() > 0)
+        self.pending() > 0 || self.jobs.as_ref().is_some_and(|jobs| jobs.pending())
     }
 
     /// `LZ4F_flush()`: fill `dst`, or complete the flush.
@@ -6133,7 +6026,9 @@ impl CompressionCtx {
                 .flush_point(dst)
                 .map_err(|error| self.invalidate(error))?;
         }
-        pos += self.emit_pending(&mut dst[pos..]);
+        pos += self
+            .emit_pending(&mut dst[pos..])
+            .map_err(|error| self.invalidate(error))?;
         if pos < dst.len() {
             self.flush_stage = FlushStage::None;
         }
@@ -6161,7 +6056,9 @@ impl CompressionCtx {
             }
         }
         if self.flush_stage == FlushStage::Emitting {
-            pos += self.emit_pending(&mut dst[pos..]);
+            pos += self
+                .emit_pending(&mut dst[pos..])
+                .map_err(|error| self.invalidate(error))?;
             if self.output_pending() {
                 return Ok(pos);
             }

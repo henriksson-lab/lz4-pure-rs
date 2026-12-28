@@ -9,7 +9,7 @@ if [[ -d upstream/lz4-1.12.0/lib ]]; then
     reference=upstream/lz4-1.12.0
 fi
 lib="${LZ4_REFERENCE_DIR:-$reference}/lib"
-cc -O2 -fPIC -shared -I"$lib" "$lib"/{lz4,lz4hc,lz4frame,xxhash}.c -o "$work/reference.so"
+cc -O2 -fPIC -shared -pthread -DLZ4F_MULTITHREAD=1 -I"$lib" "$lib"/{lz4,lz4hc,lz4frame,xxhash}.c -o "$work/reference.so"
 cargo rustc --release --lib --features c-abi --crate-type staticlib
 for suite in frame stream progressive; do
     driver="tools/upstream_${suite}_compress_audit.c"

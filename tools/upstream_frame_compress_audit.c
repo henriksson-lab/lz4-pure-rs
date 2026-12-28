@@ -65,8 +65,9 @@ static LZ4F_preferences_t mkprefs(int level, int bsid, int independent, int cks,
 
 #define DICT_LEN 32768
 #define DATA_LEN 300000
+#define JOB_DATA_LEN (2u * 1024 * 1024 + 39)
 static unsigned char dict[DICT_LEN];
-static unsigned char data[DATA_LEN];
+static unsigned char data[JOB_DATA_LEN];
 static unsigned char* out;
 static unsigned char* tmp;
 #define OUT_CAP (8u << 20)
@@ -101,15 +102,22 @@ static size_t stream_run(const LZ4F_preferences_t* p, int mode, const LZ4F_CDict
         off += len;
         k++;
         if (flush_every && (k % flush_every) == 0) {
-            r = LZ4F_flush(c, out + pos, LZ4F_compressBound(0, p), &opt);
-            if (LZ4F_isError(r)) { LZ4F_freeCompressionContext(c); return r; }
-            pos += r;
+            const size_t cap = p->nbWorkers ? 4093 : LZ4F_compressBound(0, p);
+            do {
+                r = LZ4F_flush(c, out + pos, cap, &opt);
+                if (LZ4F_isError(r)) { LZ4F_freeCompressionContext(c); return r; }
+                pos += r;
+            } while (r == cap);
         }
     }
-    r = LZ4F_compressEnd(c, out + pos, LZ4F_compressBound(0, p), &opt);
+    const size_t cap = p->nbWorkers ? 4093 : LZ4F_compressBound(0, p);
+    do {
+        r = LZ4F_compressEnd(c, out + pos, cap, &opt);
+        if (LZ4F_isError(r)) { LZ4F_freeCompressionContext(c); return r; }
+        pos += r;
+    } while (r == cap);
     LZ4F_freeCompressionContext(c);
-    if (LZ4F_isError(r)) return r;
-    return pos + r;
+    return pos;
 }
 
 /* ops: positive = compressUpdate(size), negative = uncompressedUpdate(size), 0 = flush */
@@ -147,7 +155,28 @@ int main(void) {
     out = malloc(OUT_CAP);
     tmp = malloc(OUT_CAP);
     gen_dict(dict, DICT_LEN, 12345u);
-    gen_data(data, DATA_LEN, dict, DICT_LEN, 777u);
+    gen_data(data, JOB_DATA_LEN, dict, DICT_LEN, 777u);
+
+    /* Worker completion order changes per-call lengths, so compare complete
+       frames, including a flush split over many small destination buffers. */
+    printf("worker_limit %u\n", LZ4F_getMaxNbWorkers());
+    for (unsigned workers = 1; workers <= 4; workers *= 2) {
+        for (int independent = 0; independent <= 1; ++independent) {
+            const int job_levels[] = { 1, 2, 9, 12 };
+            for (unsigned i = 0; i < 4; ++i) {
+                LZ4F_preferences_t p = mkprefs(job_levels[i], 5, independent, 3, 0);
+                p.nbWorkers = workers;
+                size_t n = stream_run(&p, 1, NULL, JOB_DATA_LEN, 29, 0);
+                snprintf(name, sizeof(name), "workers_%u_independent_%d_level_%d",
+                         workers, independent, job_levels[i]);
+                if (LZ4F_isError(n)) return 1;
+                report(name, out, n);
+                n = LZ4F_compressFrame(out, OUT_CAP, data, JOB_DATA_LEN, &p);
+                if (LZ4F_isError(n)) return 1;
+                report("one_shot_jobs", out, n);
+            }
+        }
+    }
 
     /* compressFrame, NULL prefs */
     for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {

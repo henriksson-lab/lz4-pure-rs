@@ -42,7 +42,8 @@ pub struct EncoderBuilder {
     auto_flush: bool,
     favor_dec_speed: bool,
     content_size: u64,
-    frame_jobs: bool,
+    workers: u32,
+    input_buffer_size: usize,
 }
 
 /// Streaming LZ4 frame encoder wrapping an inner [`Write`] sink.
@@ -78,7 +79,8 @@ impl EncoderBuilder {
             auto_flush: false,
             favor_dec_speed: false,
             content_size: 0,
-            frame_jobs: false,
+            workers: 0,
+            input_buffer_size: 0,
         }
     }
 
@@ -143,10 +145,23 @@ impl EncoderBuilder {
         self
     }
 
-    /// Partition linked blocks into upstream CLI jobs. The caller runs
-    /// each job synchronously, with the previous 64 KiB as history.
+    /// Enable CLI-compatible job boundaries with one worker.
     pub fn frame_jobs(&mut self, enabled: bool) -> &mut Self {
-        self.frame_jobs = enabled;
+        self.workers(enabled.into())
+    }
+
+    /// Set the maximum number of compression workers. Zero (default)
+    /// keeps compression on the caller without partitioning the frame.
+    pub fn workers(&mut self, count: u32) -> &mut Self {
+        self.workers = count;
+        self
+    }
+
+    /// Batch input into updates of this size, with a minimum of one frame
+    /// block (the default). Update boundaries can affect linked compression
+    /// when workers are disabled. Auto-flush still emits each write.
+    pub fn input_buffer_size(&mut self, size: BlockSize) -> &mut Self {
+        self.input_buffer_size = size.get_size();
         self
     }
 
@@ -168,11 +183,12 @@ impl EncoderBuilder {
             compression_level: self.level,
             auto_flush: if self.auto_flush { 1 } else { 0 },
             favor_dec_speed: if self.favor_dec_speed { 1 } else { 0 },
-            nb_workers: self.frame_jobs.into(),
+            nb_workers: self.workers,
             reserved: [0; 2],
         };
-        let buffer_size = if self.frame_jobs {
-            unsafe { LZ4F_compressBound(block_size, &preferences) }
+        let limit = block_size.max(self.input_buffer_size);
+        let buffer_size = if self.workers != 0 || limit > block_size {
+            unsafe { LZ4F_compressBound(limit, &preferences) }
         } else {
             frame_block_output_capacity(
                 block_size,
@@ -182,7 +198,7 @@ impl EncoderBuilder {
         let mut encoder = Encoder {
             w,
             c: EncoderContext::new()?,
-            limit: block_size,
+            limit,
             auto_flush: self.auto_flush,
             input: Vec::new(),
             pending: 0..0,
@@ -217,15 +233,20 @@ impl<W: Write> Encoder<W> {
         self.drain_output()?;
         self.encode_pending()?;
         self.drain_output()?;
-        let len = check_error(unsafe {
-            LZ4F_compressEnd(
-                self.c.c,
-                self.buffer.as_mut_ptr(),
-                self.buffer.len(),
-                ptr::null(),
-            )
-        })?;
-        self.w.write_all(&self.buffer[..len])
+        loop {
+            let len = check_error(unsafe {
+                LZ4F_compressEnd(
+                    self.c.c,
+                    self.buffer.as_mut_ptr(),
+                    self.buffer.len(),
+                    ptr::null(),
+                )
+            })?;
+            self.w.write_all(&self.buffer[..len])?;
+            if len < self.buffer.len() {
+                return Ok(());
+            }
+        }
     }
 
     /// Immutable writer reference.
@@ -330,15 +351,21 @@ impl<W: Write> Write for Encoder<W> {
         self.drain_output()?;
         self.encode_pending()?;
         self.drain_output()?;
-        self.pending = 0..check_error(unsafe {
-            LZ4F_flush(
-                self.c.c,
-                self.buffer.as_mut_ptr(),
-                self.buffer.len(),
-                ptr::null(),
-            )
-        })?;
-        self.drain_output()?;
+        loop {
+            let len = check_error(unsafe {
+                LZ4F_flush(
+                    self.c.c,
+                    self.buffer.as_mut_ptr(),
+                    self.buffer.len(),
+                    ptr::null(),
+                )
+            })?;
+            self.pending = 0..len;
+            self.drain_output()?;
+            if len < self.buffer.len() {
+                break;
+            }
+        }
         self.w.flush()
     }
 }
@@ -368,6 +395,42 @@ mod test {
     use super::EncoderBuilder;
     use crate::liblz4::{BlockChecksum, ContentChecksum};
     use std::io::{Read, Write};
+
+    #[test]
+    fn worker_count_preserves_frame_across_flush_and_finish() {
+        use crate::liblz4::{BlockMode, BlockSize};
+        let mut state = 42u32;
+        let input: Vec<_> = (0..4_300_031)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 24) as u8
+            })
+            .collect();
+        for mode in [BlockMode::Linked, BlockMode::Independent] {
+            let encode = |workers| {
+                let mut encoder = EncoderBuilder::new()
+                    .workers(workers)
+                    .block_mode(mode.clone())
+                    .block_size(BlockSize::Max256KB)
+                    .build(Vec::new())
+                    .unwrap();
+                encoder.write_all(&input[..2_100_019]).unwrap();
+                encoder.flush().unwrap();
+                encoder.write_all(&input[2_100_019..]).unwrap();
+                let (frame, result) = encoder.finish();
+                result.unwrap();
+                frame
+            };
+            let frame = encode(3);
+            assert!(frame == encode(1));
+            let mut decoded = Vec::new();
+            crate::Decoder::new(&frame[..])
+                .unwrap()
+                .read_to_end(&mut decoded)
+                .unwrap();
+            assert!(decoded == input);
+        }
+    }
 
     #[test]
     fn large_unsigned_levels_select_maximum_compression() {
