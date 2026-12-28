@@ -2,8 +2,11 @@
 
 Pure Rust LZ4 library with the same public API as `lz4-rs`.
 
-Translated from upstream LZ4 commit `9da37b2eebf082bfab6e57c49be71cc41119a40d`.
+Translated from upstream LZ4 v1.11.1. Compressed blocks and frames are equal to those of this
+version. Compared with v1.10.0, they differ for the fast mode, for HC levels 2 and 10 to 12, and
+in rare cases for streams at other levels. All versions can decode them.
 
+* 2026-12-28: Translation of LZ4 v1.11.1 (before: commit `9da37b2eebf082bfab6e57c49be71cc41119a40d`, between v1.10.0 and v1.11.0)
 * 2026-08-01: Added CI
 * 2026-06-14: one difference in output fixed
 * 2026-05-26: new audit. minor semantic drift fixed. performance improved, about on par. RSS is higher and need a future audit
@@ -32,6 +35,10 @@ state APIs, frame APIs, and LZ4HC entry points.
 The Rust streaming compressors own copies of their history. Callers providing
 state buffers must use this build's `LZ4_sizeofState()` or `LZ4_sizeofStateHC()`
 and 8-byte alignment. The sizes differ from the C structs in upstream headers.
+
+Frames with `nb_workers` set are cut into jobs as in the C library, with the same
+output, but they are compressed in the calling thread. Not translated: `lz4file`
+and the functions which take custom memory allocators.
 
 ## CLI
 
@@ -89,6 +96,10 @@ sizes are byte-identical to system at every level shown. The speed column is
 `system time / Rust time`: values above `1.00x` mean Rust was faster, values
 below `1.00x` mean Rust was slower. Several entries are short enough that one
 scheduler tick changes the result, so treat single-digit differences as parity.
+
+The numbers below are from before the translation of LZ4 v1.11.1. The compressed
+sizes at fast levels and at levels 2, 10, 11 and 12 are now those of v1.11.1, so
+the byte comparison needs a system `lz4` of that version.
 
 **Compression:**
 

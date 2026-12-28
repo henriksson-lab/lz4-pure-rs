@@ -121,7 +121,7 @@ pub struct LZ4FDecompressOptions {
     /// in owned context storage, so the flag is accepted but has no behavioral
     /// effect.
     pub stable_dst: c_uint,
-    /// Skip content and raw block checksums. Upstream always verifies compressed blocks.
+    /// Skip the block and content checksums, for the remainder of the frame.
     pub skipChecksums: c_uint,
     pub reserved: [c_uint; 2],
 }
@@ -152,7 +152,7 @@ pub struct LZ4FCDict {
 
 pub const LZ4F_VERSION: c_uint = 100;
 
-const LZ4_VERSION_NUMBER: c_int = 11000;
+const LZ4_VERSION_NUMBER: c_int = 11101;
 const MINMATCH: usize = 4;
 const LZ4_HASH_BITS: usize = 12;
 const LZ4_HASH_BITS_U16: usize = LZ4_HASH_BITS + 1;
@@ -244,7 +244,7 @@ static ERROR_FRAME_TYPE_NAME: &[u8] = b"ERROR_frameType_unknown\0";
 static ERROR_SRC_PTR_NAME: &[u8] = b"ERROR_srcPtr_wrong\0";
 static ERROR_DECOMPRESSION_FAILED_NAME: &[u8] = b"ERROR_decompressionFailed\0";
 static ERROR_HEADER_CHECKSUM_NAME: &[u8] = b"ERROR_headerChecksum_invalid\0";
-static ERROR_DST_NAME: &[u8] = b"ERROR_dstMaxSize_tooSmall\0";
+static ERROR_DST_NAME: &[u8] = b"ERROR_dstCapacity_tooSmall\0";
 static ERROR_BAD_HEADER_NAME: &[u8] = b"ERROR_frameHeader_incomplete\0";
 static ERROR_CHECKSUM_NAME: &[u8] = b"ERROR_contentChecksum_invalid\0";
 static ERROR_FRAME_DECODING_ALREADY_STARTED_NAME: &[u8] = b"ERROR_frameDecoding_alreadyStarted\0";
@@ -254,7 +254,7 @@ static ERROR_PARAMETER_NULL_NAME: &[u8] = b"ERROR_parameter_null\0";
 static ERROR_IO_WRITE_NAME: &[u8] = b"ERROR_io_write\0";
 static ERROR_IO_READ_NAME: &[u8] = b"ERROR_io_read\0";
 static ERROR_UNSPECIFIED_NAME: &[u8] = b"Unspecified error code\0";
-static LZ4_VERSION_STRING_BYTES: &[u8] = b"1.10.0\0";
+static LZ4_VERSION_STRING_BYTES: &[u8] = b"1.11.1\0";
 
 const fn lz4f_error(code: usize) -> usize {
     usize::MAX - (code - 1)
@@ -327,7 +327,8 @@ struct DecompressionCtx {
     dictionary: Vec<u8>,
     content_hasher: XxHash32,
     block_hasher: XxHash32,
-    skip_checksums: bool,
+    skip_block_checksum: bool,
+    skip_content_checksum: bool,
     header: [u8; LZ4F_MAX_FH_SIZE],
 }
 
@@ -543,6 +544,16 @@ impl DecodeStreamCtx {
     }
 }
 
+impl DecompressionCtx {
+    fn block_checksum_size(&self) -> usize {
+        if self.block_checksum {
+            LZ4F_BF_SIZE
+        } else {
+            0
+        }
+    }
+}
+
 impl Default for DecompressionCtx {
     fn default() -> Self {
         Self {
@@ -565,7 +576,8 @@ impl Default for DecompressionCtx {
             dictionary: Vec::new(),
             content_hasher: XxHash32::new(0),
             block_hasher: XxHash32::new(0),
-            skip_checksums: false,
+            skip_block_checksum: false,
+            skip_content_checksum: false,
             header: [0; LZ4F_MAX_FH_SIZE],
         }
     }
@@ -1084,9 +1096,12 @@ pub unsafe extern "C" fn LZ4_compressHC2_limitedOutput_withStateHC(
 /// - `dstCapacity` : is the size of destination buffer (which must be already allocated),
 ///   presumed an upper bound of decompressed size.
 /// - return : the number of bytes decompressed into destination buffer (necessarily
-///   `<= dstCapacity`). If destination buffer is not large enough, decoding will
-///   stop and output an error code (negative value). If the source stream is
-///   detected malformed, the function will stop decoding and return a negative result.
+///   `<= dstCapacity`), or a negative value if it fails (since v1.11.0):
+///   -1 : malformed input, or any other error.
+///   -2 : the block does not fit into `dstCapacity`.
+///   -3 : a match refers to data before the output and the dictionary (if any), for example
+///   because the dictionary is missing.
+///   Damaged input can give any of them.
 ///
 /// Note 1 : This function is protected against malicious data packets: it will never write
 /// outside `dst` buffer, nor read outside `source` buffer, even if the compressed block is
@@ -1117,6 +1132,7 @@ pub unsafe extern "C" fn LZ4_decompress_safe(
         maxDecompressedSize as usize,
         0,
         ptr::null(),
+        0,
         0,
     )
 }
@@ -1170,6 +1186,7 @@ pub unsafe extern "C" fn LZ4_decompress_safe_usingDict(
             dictSize as usize,
             ptr::null(),
             0,
+            0,
         );
     }
     // `LZ4_decompress_safe_forceExtDict`.
@@ -1181,6 +1198,7 @@ pub unsafe extern "C" fn LZ4_decompress_safe_usingDict(
         0,
         dictStart as *const u8,
         dictSize as usize,
+        0,
     )
 }
 
@@ -1220,6 +1238,7 @@ pub unsafe extern "C" fn LZ4_decompress_safe_partial(
         out as usize,
         0,
         ptr::null(),
+        0,
         0,
     )
 }
@@ -1276,6 +1295,7 @@ pub unsafe extern "C" fn LZ4_decompress_safe_partial_usingDict(
             prefix,
             ptr::null(),
             0,
+            0,
         );
     }
     // `LZ4_decompress_safe_partial_forceExtDict`.
@@ -1287,6 +1307,7 @@ pub unsafe extern "C" fn LZ4_decompress_safe_partial_usingDict(
         0,
         dictStart as *const u8,
         dictSize as usize,
+        0,
     )
 }
 
@@ -1304,7 +1325,7 @@ pub extern "C" fn LZ4_decoderRingBufferSize(maxBlockSize: c_int) -> c_int {
         return 0;
     }
     let max_block_size = cmp::max(maxBlockSize, 16);
-    max_block_size.saturating_add((LZ4_DISTANCE_MAX + 1 + 14) as c_int)
+    max_block_size.saturating_add((LZ4_DISTANCE_MAX + 1 + 64) as c_int)
 }
 
 /// Deprecated since v1.9.0; use `LZ4_decompress_safe_partial()` instead.
@@ -1432,6 +1453,7 @@ pub unsafe extern "C" fn LZ4_decompress_safe_withPrefix64k(
         maxDstSize as usize,
         64 * 1024,
         ptr::null(),
+        0,
         0,
     )
 }
@@ -2181,10 +2203,7 @@ pub unsafe extern "C" fn LZ4F_getFrameInfo(
     if inner.stage > DStage::StoreFrameHeader {
         *srcSizePtr = 0;
         *frameInfoPtr = frame_info_from_decompression_ctx(inner);
-        return match frame_decompress(inner, &mut [], &[]) {
-            Ok((_, _, hint)) => hint,
-            Err(code) => code,
-        };
+        return frame_decompress(inner, &mut [], &[]).2;
     }
     if inner.stage == DStage::StoreFrameHeader {
         *srcSizePtr = 0;
@@ -2258,8 +2277,12 @@ pub unsafe extern "C" fn LZ4F_headerSize(src: *const c_void, srcSize: size_t) ->
 ///   call. The current frame is not yet complete.
 /// - `0` : The current frame is fully decoded. If `*srcSizePtr` is less than the provided
 ///   value, the unconsumed tail is the start of another frame (if any).
-/// - error : An error code; test with `LZ4F_isError(ret)`. After an error, `dctx` is not
-///   resumable: call `LZ4F_resetDecompressionContext()` before reusing it.
+///   The hint extends up to the end of the next block header (or end mark). Providing
+///   exactly that much input stops the decoder right after a block header, which locates
+///   the start of each block (see `LZ4F_resumeFrame()`).
+/// - error : An error code; test with `LZ4F_isError(ret)`. `*srcSizePtr` and `*dstSizePtr`
+///   still tell the progress. After an error, `dctx` is not resumable: call
+///   `LZ4F_resetDecompressionContext()` before reusing it.
 ///
 /// Notes:
 /// - The function may not consume all provided input on each call. Always check `*srcSizePtr`.
@@ -2296,7 +2319,8 @@ pub unsafe extern "C" fn LZ4F_decompress(
     let inner = &mut *(ctx.0 as *mut DecompressionCtx);
     // Once set, checksums stay disabled for the remainder of the frame.
     if !dOptPtr.is_null() && (*dOptPtr).skipChecksums != 0 {
-        inner.skip_checksums = true;
+        inner.skip_block_checksum = true;
+        inner.skip_content_checksum = true;
     }
     // `stable_dst` is an upstream storage optimization. This implementation
     // keeps linked-block history in `DecompressionCtx::dictionary`, so both
@@ -2311,14 +2335,10 @@ pub unsafe extern "C" fn LZ4F_decompress(
     } else {
         slice::from_raw_parts_mut(dstBuffer, dst_capacity)
     };
-    match frame_decompress(inner, dst, src) {
-        Ok((consumed, written, hint)) => {
-            *srcSizePtr = consumed;
-            *dstSizePtr = written;
-            hint
-        }
-        Err(code) => code,
-    }
+    let (consumed, written, result) = frame_decompress(inner, dst, src);
+    *srcSizePtr = consumed;
+    *dstSizePtr = written;
+    result
 }
 
 /// Convert the C API's recommended read size into a limit for a single-frame
@@ -2329,11 +2349,6 @@ pub(crate) unsafe fn frame_read_limit(ctx: LZ4FDecompressionContext, hint: usize
     match inner.stage {
         // Until magic is known this might be an eight-byte skippable frame.
         DStage::StoreFrameHeader => (inner.tmp_in_target - inner.tmp_in_size, false),
-        // The upstream hint counts a block checksum twice when buffering.
-        DStage::StoreCBlock => (
-            inner.tmp_in_target - inner.tmp_in_size + LZ4F_BH_SIZE,
-            false,
-        ),
         DStage::FlushOut => (hint, true),
         _ => (hint, false),
     }
@@ -2375,6 +2390,94 @@ pub unsafe extern "C" fn LZ4F_decompress_usingDict(
         srcSizePtr,
         decompressOptionsPtr,
     )
+}
+
+/// `LZ4F_resumeFrame()` : v1.11.0+
+/// Prepares `ctx` to decode a frame starting from one of its blocks, instead of from its
+/// beginning, for random access with information recorded during a previous decoding pass.
+/// Block starts can be located by providing `LZ4F_decompress()` with exactly the hinted amount
+/// of input: decoding then stops right after a block header (the block starts at the beginning
+/// of this header).
+///
+/// - `frameInfo` : frame parameters, as provided by `LZ4F_getFrameInfo()`.
+/// - `decodedPos` : position of the block within the frame's decoded content.
+/// - `dict`, `dictSize` : data the block may refer to. With linked blocks, the (up to) 64 KB
+///   decoded right before the block, preceded by the end of the frame's dictionary if less than
+///   64 KB were decoded. With independent blocks, the frame's dictionary if any.
+///
+/// Then, provide `LZ4F_decompress()` with compressed data starting at the block header. Block
+/// checksums and content size remain verified, but the content checksum, which covers the whole
+/// frame, is skipped. Any decoding in progress within `ctx` is abandoned.
+///
+/// This implementation copies the dictionary: it does not need to remain accessible.
+///
+/// - return : 0, or an error code (can be tested using `LZ4F_isError()`).
+#[cfg_attr(feature = "c-abi", no_mangle)]
+pub unsafe extern "C" fn LZ4F_resumeFrame(
+    ctx: LZ4FDecompressionContext,
+    frameInfo: *const LZ4FFrameInfo,
+    decodedPos: c_ulonglong,
+    dict: *const c_void,
+    dictSize: size_t,
+) -> size_t {
+    if ctx.0.is_null() || frameInfo.is_null() || (dict.is_null() && dictSize > 0) {
+        return ERROR_PARAMETER_NULL;
+    }
+    // Read the enums as integers: a C caller can pass any value.
+    let block_size_id = ptr::addr_of!((*frameInfo).block_size_id)
+        .cast::<c_uint>()
+        .read();
+    let block_mode = ptr::addr_of!((*frameInfo).block_mode)
+        .cast::<c_uint>()
+        .read();
+    let content_checksum = ptr::addr_of!((*frameInfo).content_checksum_flag)
+        .cast::<c_uint>()
+        .read();
+    let frame_type = ptr::addr_of!((*frameInfo).frame_type)
+        .cast::<c_uint>()
+        .read();
+    let block_checksum = ptr::addr_of!((*frameInfo).block_checksum_flag)
+        .cast::<c_uint>()
+        .read();
+    let content_size = (*frameInfo).content_size;
+    if frame_type != 0 {
+        return ERROR_FRAME_TYPE_UNKNOWN;
+    }
+    if !(4..=7).contains(&block_size_id) {
+        return ERROR_MAX_BLOCK_SIZE_INVALID;
+    }
+    if block_mode > 1 {
+        return ERROR_BLOCK_MODE_INVALID;
+    }
+    if block_checksum > 1 || content_checksum > 1 {
+        return ERROR_PARAMETER_INVALID;
+    }
+    if content_size != 0 && decodedPos > content_size {
+        return ERROR_FRAME_SIZE_WRONG;
+    }
+
+    let ctx = &mut *(ctx.0 as *mut DecompressionCtx);
+    let dict = if dictSize == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(dict as *const u8, dictSize)
+    };
+    reset_decompression_ctx(ctx);
+    ctx.skippable = false;
+    ctx.block_size_id = block_size_id as u8;
+    ctx.block_independent = block_mode == 1;
+    ctx.block_checksum = block_checksum == 1;
+    ctx.content_checksum = content_checksum == 1;
+    ctx.content_size = content_size;
+    ctx.dict_id = (*frameInfo).dict_id;
+    ctx.max_block = block_max_size(ctx.block_size_id);
+    if content_size != 0 {
+        ctx.frame_remaining = content_size - decodedPos;
+    }
+    ctx.dictionary.extend_from_slice(decode_history(dict));
+    ctx.skip_content_checksum = true;
+    ctx.stage = DStage::Init;
+    0
 }
 
 /// `LZ4F_resetDecompressionContext()` : added in v1.8.0
@@ -3609,6 +3712,11 @@ pub unsafe extern "C" fn LZ4_decompress_safe_continue(
     let src = slice::from_raw_parts(src as *const u8, srcSize as usize);
     let dst = slice::from_raw_parts_mut(dst as *mut u8, dstCapacity as usize);
     let history = ctx.history_for(dst.as_ptr() as usize);
+    let adjacent = if ctx.prefix_end == dst.as_ptr() as usize {
+        ctx.prefix_len
+    } else {
+        0
+    };
     let n = decompress_generic::<false, true>(
         src.as_ptr(),
         dst.as_mut_ptr(),
@@ -3617,6 +3725,7 @@ pub unsafe extern "C" fn LZ4_decompress_safe_continue(
         0,
         history.as_ptr(),
         history.len(),
+        adjacent,
     );
     if n > 0 {
         ctx.record(&dst[..n as usize]);
@@ -6627,9 +6736,9 @@ fn emit_len(dst: &mut [u8], mut op: usize, len: usize, base: usize) -> Option<us
     Some(op)
 }
 
-// Mirrors upstream `FASTLOOP_SAFE_DISTANCE` (lz4.c:249). The fast decode loop
-// requires this much headroom in both directions so it can wild-copy 32 bytes
-// past the current cursor without checking on every token.
+// Mirrors upstream `FASTLOOP_SAFE_DISTANCE`. The fast decode loop requires this
+// much headroom so that it can wild-copy past the current cursor without
+// checking on every token.
 const FASTLOOP_SAFE_DISTANCE: usize = 64;
 const DEC_ML_BITS: usize = 4;
 const DEC_ML_MASK: usize = (1 << DEC_ML_BITS) - 1;
@@ -6704,27 +6813,8 @@ unsafe fn memcpy_using_offset_base(
     wild_copy_8(dst_ptr, src_ptr, dst_end);
 }
 
-/// Matches longer than this are copied by `copy_long_match`.
+/// Matches longer than this are copied by `copy_match_exact`.
 const LONG_MATCH: usize = 64;
-
-/// Copy exactly `length` match bytes, doubling the repeated part each step.
-///
-/// Upstream copies long overlapping matches in 8-byte stripes. The bytes are
-/// the same, but this is several times faster on long runs.
-///
-/// # Safety
-/// `offset` must not be 0, `dst - offset .. dst` must be readable and
-/// `dst[..length]` writable, in one allocation.
-#[inline(never)]
-unsafe fn copy_long_match(dst: *mut u8, offset: usize, length: usize) {
-    let src = dst.sub(offset);
-    let mut done = 0;
-    while done < length {
-        let n = cmp::min(offset + done, length - done);
-        ptr::copy_nonoverlapping(src, dst.add(done), n);
-        done += n;
-    }
-}
 
 /// Match copy for `offset < 16` in the fast decode loop.
 ///
@@ -6738,8 +6828,8 @@ unsafe fn memcpy_using_offset(
     offset: usize,
 ) {
     let length = dst_end.offset_from(dst_ptr) as usize;
-    if length > LONG_MATCH && offset != 0 {
-        return copy_long_match(dst_ptr, offset, length);
+    if length > LONG_MATCH {
+        return copy_match_exact(dst_ptr, offset, length);
     }
     let v: [u8; 8] = match offset {
         1 => [*src_ptr; 8],
@@ -6772,114 +6862,101 @@ unsafe fn read_le16_dec(p: *const u8) -> usize {
     u16::from_le_bytes([*p, *p.add(1)]) as usize
 }
 
-/// Read the variable-length literal or match length extension. `ilimit` is
-/// the input position after which, if the length is not decoded, the input is
-/// necessarily corrupted (may be negative for tiny inputs).
-///
-/// Mirrors upstream `read_variable_length` (lz4.c:1975).
+/// Read the variable-length extension of a literal or match length. `ilimit`
+/// is the first input position which can't be part of it, because the bytes
+/// from there are needed for other fields.
 #[inline(always)]
-unsafe fn read_variable_length(
-    src: *const u8,
-    ip: &mut usize,
-    ilimit: isize,
-    initial_check: bool,
-) -> Option<usize> {
-    if initial_check && (*ip as isize) >= ilimit {
-        return None;
-    }
-    let mut s = *src.add(*ip) as usize;
-    *ip += 1;
-    let mut length = s;
-    if (*ip as isize) > ilimit {
-        return None;
-    }
-    if usize::BITS < 64 && length > usize::MAX / 2 {
-        return None;
-    }
-    if s != 255 {
-        return Some(length);
-    }
+unsafe fn read_variable_length(src: *const u8, ip: &mut usize, ilimit: usize) -> Option<usize> {
+    let mut length = 0usize;
     loop {
-        s = *src.add(*ip) as usize;
+        if *ip >= ilimit {
+            return None;
+        }
+        let s = *src.add(*ip) as usize;
         *ip += 1;
         length += s;
-        if (*ip as isize) > ilimit {
-            return None;
+        if s != 255 {
+            return Some(length);
         }
         if usize::BITS < 64 && length > usize::MAX / 2 {
             return None;
         }
-        if s != 255 {
-            break;
+    }
+}
+
+/// `LZ4_copyMatchExact()`: copy a match which can overlap its own output, and
+/// write nothing beyond it. The invalid offset 0 gives zeros.
+///
+/// Also faster than copies in small stripes for long matches with a small
+/// offset, because the repeated part doubles at each step.
+///
+/// # Safety
+/// `dst - offset .. dst` must be readable and `dst[..length]` writable, in one
+/// allocation.
+#[inline(never)]
+unsafe fn copy_match_exact(mut dst: *mut u8, offset: usize, mut length: usize) {
+    if offset == 0 {
+        ptr::write_bytes(dst, 0, length);
+        return;
+    }
+    let mut src = dst.sub(offset) as *const u8;
+    let mut available = offset;
+    while length > available {
+        ptr::copy_nonoverlapping(src, dst, available);
+        dst = dst.add(available);
+        length -= available;
+        if available >= 2048 {
+            // Larger copies of data which was just written are slower.
+            src = src.add(available);
+        } else {
+            available *= 2;
         }
     }
-    Some(length)
+    ptr::copy_nonoverlapping(src, dst, length);
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SafeEntry {
-    /// Start of a new sequence (`while(1)` head of the safe loop).
-    Top,
-    /// `safe_literal_copy:` label.
-    LiteralCopy,
-    /// `_copy_match:` label (match length not yet extended).
-    DecodeMatch,
-    /// `safe_match_copy:` label (final match length known).
-    MatchCopy,
-}
-
-/// Match copy whose source starts inside the external dictionary.
-/// `back` is `lowPrefix - match` (> 0). Returns the new `op`.
-///
-/// Mirrors the `usingExtDict` branch of upstream `LZ4_decompress_generic`.
+/// `LZ4_copyExtDictMatch()`: copy a match which starts `back` bytes before the
+/// end of the external dictionary, and can continue into the current prefix.
+/// Returns the new `op`.
 #[inline(always)]
 unsafe fn copy_ext_dict_match(
     dst: *mut u8,
-    mut op: usize,
+    op: usize,
     prefix_size: usize,
-    dict_start: *const u8,
-    dict_size: usize,
+    dict_end: *const u8,
     back: usize,
     length: usize,
 ) -> usize {
-    let dict_end = dict_start.add(dict_size);
-    if length <= back {
-        ptr::copy(dict_end.sub(back), dst.add(op), length);
-        op + length
-    } else {
-        let copy_size = back;
-        let rest_size = length - copy_size;
-        ptr::copy(dict_end.sub(copy_size), dst.add(op), copy_size);
-        op += copy_size;
-        let low_prefix = dst.sub(prefix_size) as *const u8;
-        if rest_size > op + prefix_size {
-            let mut o = dst.add(op);
-            let end = o.add(rest_size);
-            let mut from = low_prefix;
-            while o < end {
-                *o = *from;
-                o = o.add(1);
-                from = from.add(1);
-            }
-        } else {
-            ptr::copy_nonoverlapping(low_prefix, dst.add(op), rest_size);
-        }
-        op + rest_size
+    let from_dict = cmp::min(back, length);
+    ptr::copy(dict_end.sub(back), dst.add(op), from_dict);
+    if length > back {
+        let op = op + back;
+        copy_match_exact(dst.add(op), op + prefix_size, length - back);
     }
+    op + length
 }
 
-/// Core block decoder, a translation of upstream `LZ4_decompress_generic`
-/// (lz4.c:2019) with `LZ4_FAST_DEC_LOOP` enabled (the x86-64 default).
+/// Malformed input.
+const DEC_ERROR: c_int = -1;
+/// The block does not fit into the output buffer.
+const DEC_ERROR_DST_TOO_SMALL: c_int = -2;
+/// An offset refers to data before the prefix and the dictionary.
+const DEC_ERROR_OFFSET: c_int = -3;
+
+/// Core block decoder, a translation of upstream `LZ4_decompress_generic()`
+/// with `LZ4_FAST_DEC_LOOP` enabled (the x86-64 default).
 ///
 /// - `PARTIAL` mirrors `partialDecoding == partial_decode`.
 /// - `EXT_DICT` mirrors `dict == usingExtDict`.
 /// - `prefix_size` is `dst - lowPrefix`: the number of already-decoded bytes
 ///   immediately preceding `dst` that matches may reference (64 KiB for
 ///   `withPrefix64k`).
+/// - `adjacent` is how much of the end of the dictionary upstream would find
+///   just before `dst`. Upstream does not check in all cases that a block ends
+///   with literals, and checks less for matches in its prefix.
 ///
-/// Returns the number of decoded bytes, or `-(consumed input) - 1` on error,
-/// exactly like upstream. All memory accesses are derived from the `src`,
-/// `dst` and `dict_start` raw pointers.
+/// Returns the number of decoded bytes, or one of the errors above. All memory
+/// accesses are derived from the `src`, `dst` and `dict_start` raw pointers.
 ///
 /// # Safety
 /// `src[..src_size]` must be readable, `dst[..output_size]` writable,
@@ -6894,6 +6971,7 @@ unsafe fn decompress_generic<const PARTIAL: bool, const EXT_DICT: bool>(
     prefix_size: usize,
     dict_start: *const u8,
     dict_size: usize,
+    adjacent: usize,
 ) -> c_int {
     let iend = src_size;
     let oend = output_size;
@@ -6902,68 +6980,77 @@ unsafe fn decompress_generic<const PARTIAL: bool, const EXT_DICT: bool>(
     // Offsets beyond `op + low_limit` point outside every buffer
     // (`match + dictSize < lowPrefix`).
     let low_limit = prefix_size + dict_size;
+    let dict_end = dict_start.wrapping_add(dict_size);
 
-    macro_rules! output_error {
-        () => {
-            return (-(ip as isize) - 1) as c_int
-        };
-    }
-    macro_rules! try_len {
-        ($e:expr) => {
-            match $e {
-                Some(v) => v,
-                None => output_error!(),
+    macro_rules! read_length {
+        ($length:expr, $ilimit:expr) => {
+            match read_variable_length(src, &mut ip, $ilimit) {
+                Some(more) => $length.saturating_add(more),
+                None => return DEC_ERROR,
             }
         };
     }
 
     // Special cases.
     if output_size == 0 {
-        if PARTIAL {
-            return 0;
-        }
-        return if src_size == 1 && *src == 0 { 0 } else { -1 };
+        return if PARTIAL || (src_size == 1 && *src == 0) {
+            0
+        } else if src_size > 1 {
+            DEC_ERROR_DST_TOO_SMALL
+        } else {
+            DEC_ERROR
+        };
     }
     if src_size == 0 {
-        return -1;
+        return DEC_ERROR;
     }
+    // At least RUN_MASK literals follow the extension of their length. The
+    // last token and literals follow the extension of a match length.
+    let literal_len_limit = iend.saturating_sub(DEC_RUN_MASK);
+    let match_len_limit = iend.saturating_sub(1 + LAST_LITERALS);
 
-    let mut token: usize = 0;
-    let mut length: usize = 0;
-    let mut offset: usize = 0;
-    let mut entry = SafeEntry::Top;
+    // Set by the fast loop, if it hands over a decoded match.
+    let mut length = 0usize;
+    let mut offset = 0usize;
+    let mut match_decoded = false;
 
-    if oend >= FASTLOOP_SAFE_DISTANCE {
+    // In a ring buffer which restarts at its beginning, the oldest history is
+    // just ahead of `op`. Wide copies could overwrite it.
+    let history_ahead = EXT_DICT
+        && (dict_end as usize)
+            .wrapping_sub(dst.wrapping_sub(prefix_size) as usize)
+            .wrapping_sub(LZ4_DISTANCE_MAX)
+            < FASTLOOP_SAFE_DISTANCE;
+
+    if oend >= FASTLOOP_SAFE_DISTANCE && !history_ahead {
         // Fast loop: decode sequences as long as output < oend - FASTLOOP_SAFE_DISTANCE.
+        // It ends at the start of a sequence, or with a decoded match.
         loop {
-            token = *src.add(ip) as usize;
+            let token_pos = ip;
+            let token = *src.add(ip) as usize;
             ip += 1;
-            length = token >> DEC_ML_BITS;
+            if ip + 17 > iend {
+                ip = token_pos;
+                break;
+            }
 
-            if length == DEC_RUN_MASK {
-                let addl = try_len!(read_variable_length(
-                    src,
-                    &mut ip,
-                    iend as isize - DEC_RUN_MASK as isize,
-                    true
-                ));
-                length = try_len!(length.checked_add(addl));
-                if op.saturating_add(length).saturating_add(32) > oend
-                    || ip.saturating_add(length).saturating_add(32) > iend
+            let lit_len = token >> DEC_ML_BITS;
+            if lit_len == DEC_RUN_MASK {
+                let lit_len = read_length!(lit_len, literal_len_limit);
+                if op.saturating_add(lit_len).saturating_add(64) > oend
+                    || ip.saturating_add(lit_len).saturating_add(64) > iend
                 {
-                    entry = SafeEntry::LiteralCopy;
+                    // Nothing is written yet: the safe loop reads it again.
+                    ip = token_pos;
                     break;
                 }
-                wild_copy_32(dst.add(op), src.add(ip), dst.add(op + length));
-                ip += length;
-                op += length;
-            } else if ip + 17 <= iend {
-                ptr::copy_nonoverlapping(src.add(ip), dst.add(op), 16);
-                ip += length;
-                op += length;
+                wild_copy_32(dst.add(op), src.add(ip), dst.add(op + lit_len));
+                ip += lit_len;
+                op += lit_len;
             } else {
-                entry = SafeEntry::LiteralCopy;
-                break;
+                ptr::copy_nonoverlapping(src.add(ip), dst.add(op), 16);
+                ip += lit_len;
+                op += lit_len;
             }
 
             offset = read_le16_dec(src.add(ip));
@@ -6971,21 +7058,15 @@ unsafe fn decompress_generic<const PARTIAL: bool, const EXT_DICT: bool>(
 
             length = token & DEC_ML_MASK;
             if length == DEC_ML_MASK {
-                let addl = try_len!(read_variable_length(
-                    src,
-                    &mut ip,
-                    iend as isize - LAST_LITERALS as isize + 1,
-                    false
-                ));
-                length = try_len!(length.checked_add(addl + MINMATCH));
+                length = read_length!(length + MINMATCH, match_len_limit);
                 if op.saturating_add(length) >= oend - FASTLOOP_SAFE_DISTANCE {
-                    entry = SafeEntry::MatchCopy;
+                    match_decoded = true;
                     break;
                 }
             } else {
                 length += MINMATCH;
                 if op + length >= oend - FASTLOOP_SAFE_DISTANCE {
-                    entry = SafeEntry::MatchCopy;
+                    match_decoded = true;
                     break;
                 }
                 // Fastpath: skip wildcopy for short, non-overlapping matches.
@@ -7001,25 +7082,11 @@ unsafe fn decompress_generic<const PARTIAL: bool, const EXT_DICT: bool>(
             }
 
             if offset > op + low_limit {
-                output_error!();
+                return DEC_ERROR_OFFSET;
             }
             if EXT_DICT && offset > op + prefix_size {
-                if op + length > oend - LAST_LITERALS {
-                    if PARTIAL {
-                        length = cmp::min(length, oend - op);
-                    } else {
-                        output_error!();
-                    }
-                }
-                op = copy_ext_dict_match(
-                    dst,
-                    op,
-                    prefix_size,
-                    dict_start,
-                    dict_size,
-                    offset - op - prefix_size,
-                    length,
-                );
+                let back = offset - op - prefix_size;
+                op = copy_ext_dict_match(dst, op, prefix_size, dict_end, back, length);
                 continue;
             }
 
@@ -7037,16 +7104,16 @@ unsafe fn decompress_generic<const PARTIAL: bool, const EXT_DICT: bool>(
 
     // Safe loop: decode remaining sequences.
     loop {
-        if entry == SafeEntry::Top {
-            token = *src.add(ip) as usize;
+        if !std::mem::take(&mut match_decoded) {
+            let token = *src.add(ip) as usize;
             ip += 1;
-            length = token >> DEC_ML_BITS;
+            let mut lit_len = token >> DEC_ML_BITS;
 
-            if length != DEC_RUN_MASK && ip + 16 < iend && op + 32 <= oend {
+            if lit_len != DEC_RUN_MASK && ip + 16 < iend && op + 32 <= oend {
                 // Two-stage shortcut: copy 16 literal bytes, then possibly 18 match bytes.
                 ptr::copy_nonoverlapping(src.add(ip), dst.add(op), 16);
-                op += length;
-                ip += length;
+                op += lit_len;
+                ip += lit_len;
 
                 length = token & DEC_ML_MASK;
                 offset = read_le16_dec(src.add(ip));
@@ -7061,170 +7128,88 @@ unsafe fn decompress_generic<const PARTIAL: bool, const EXT_DICT: bool>(
                     op += length + MINMATCH;
                     continue;
                 }
-                entry = SafeEntry::DecodeMatch;
-            } else {
-                if length == DEC_RUN_MASK {
-                    let addl = try_len!(read_variable_length(
-                        src,
-                        &mut ip,
-                        iend as isize - DEC_RUN_MASK as isize,
-                        true
-                    ));
-                    length = try_len!(length.checked_add(addl));
-                }
-                entry = SafeEntry::LiteralCopy;
-            }
-        }
-
-        if entry == SafeEntry::LiteralCopy {
-            let mut cpy = op.saturating_add(length);
-            if cpy.saturating_add(MFLIMIT) > oend
-                || ip
-                    .saturating_add(length)
-                    .saturating_add(2 + 1 + LAST_LITERALS)
-                    > iend
-            {
-                if PARTIAL {
-                    if ip.saturating_add(length) > iend {
-                        length = iend - ip;
-                        cpy = op + length;
-                    }
-                    if cpy > oend {
-                        cpy = oend;
-                        length = oend - op;
-                    }
-                } else if ip.saturating_add(length) != iend || cpy > oend {
-                    output_error!();
-                }
-                ptr::copy(src.add(ip), dst.add(op), length);
-                ip += length;
-                op += length;
-                if !PARTIAL || cpy == oend || ip + 2 >= iend {
-                    break;
+                if EXT_DICT
+                    && length != DEC_ML_MASK
+                    && offset >= 8
+                    && offset > op + prefix_size
+                    && offset <= op + adjacent
+                {
+                    let back = offset - op - prefix_size;
+                    length += MINMATCH;
+                    op = copy_ext_dict_match(dst, op, prefix_size, dict_end, back, length);
+                    continue;
                 }
             } else {
-                wild_copy_8(dst.add(op), src.add(ip), dst.add(cpy));
-                ip += length;
-                op = cpy;
+                if lit_len == DEC_RUN_MASK {
+                    lit_len = read_length!(lit_len, literal_len_limit);
+                }
+                let lit_end = ip.saturating_add(lit_len);
+                let cpy = op.saturating_add(lit_len);
+                if cpy.saturating_add(MFLIMIT) > oend
+                    || lit_end.saturating_add(2 + 1 + LAST_LITERALS) > iend
+                {
+                    // Must be the last literals, but a partial decoding can
+                    // also stop within them.
+                    if PARTIAL {
+                        lit_len = lit_len.min(iend - ip).min(oend - op);
+                    } else if lit_end != iend || cpy > oend {
+                        return if lit_end <= iend && cpy.saturating_add(MFLIMIT) > oend {
+                            DEC_ERROR_DST_TOO_SMALL
+                        } else {
+                            DEC_ERROR
+                        };
+                    }
+                    ptr::copy(src.add(ip), dst.add(op), lit_len);
+                    ip += lit_len;
+                    op += lit_len;
+                    if !PARTIAL || op == oend || ip + 2 >= iend {
+                        break;
+                    }
+                } else {
+                    wild_copy_8(dst.add(op), src.add(ip), dst.add(cpy));
+                    ip = lit_end;
+                    op = cpy;
+                }
+
+                offset = read_le16_dec(src.add(ip));
+                ip += 2;
+                length = token & DEC_ML_MASK;
             }
 
-            offset = read_le16_dec(src.add(ip));
-            ip += 2;
-            length = token & DEC_ML_MASK;
-            entry = SafeEntry::DecodeMatch;
-        }
-
-        if entry == SafeEntry::DecodeMatch {
             if length == DEC_ML_MASK {
-                let addl = try_len!(read_variable_length(
-                    src,
-                    &mut ip,
-                    iend as isize - LAST_LITERALS as isize + 1,
-                    false
-                ));
-                length = try_len!(length.checked_add(addl));
+                length = read_length!(length, match_len_limit);
             }
-            length += MINMATCH;
+            length = length.saturating_add(MINMATCH);
         }
-        entry = SafeEntry::Top;
 
-        // safe_match_copy:
-        if offset > op.saturating_add(low_limit) {
-            output_error!();
+        // The match is decoded, but its offset not checked yet.
+        if offset > op + low_limit {
+            return DEC_ERROR_OFFSET;
+        }
+        if op.saturating_add(length).saturating_add(LAST_LITERALS) > oend {
+            // The last bytes of a block must be literals.
+            if !PARTIAL {
+                return DEC_ERROR_DST_TOO_SMALL;
+            }
+            length = cmp::min(length, oend - op);
         }
         if EXT_DICT && offset > op + prefix_size {
-            if op.saturating_add(length).saturating_add(LAST_LITERALS) > oend {
-                if PARTIAL {
-                    length = cmp::min(length, oend - op);
-                } else {
-                    output_error!();
-                }
-            }
-            op = copy_ext_dict_match(
-                dst,
-                op,
-                prefix_size,
-                dict_start,
-                dict_size,
-                offset - op - prefix_size,
-                length,
-            );
+            let back = offset - op - prefix_size;
+            op = copy_ext_dict_match(dst, op, prefix_size, dict_end, back, length);
             continue;
         }
 
-        // Copy match within block.
-        let cpy = op.saturating_add(length);
-        if !PARTIAL && length > LONG_MATCH && offset != 0 {
-            if cpy.saturating_add(LAST_LITERALS) > oend {
-                // Last LASTLITERALS bytes must be literals (uncompressed).
-                output_error!();
-            }
-            copy_long_match(dst.add(op), offset, length);
+        let cpy = op + length;
+        if cpy + MATCH_SAFEGUARD_DISTANCE > oend || length > LONG_MATCH {
+            copy_match_exact(dst.add(op), offset, length);
             op = cpy;
-            continue;
-        }
-        let mut m = dst.add(op).sub(offset) as *const u8;
-
-        if PARTIAL && cpy.saturating_add(MATCH_SAFEGUARD_DISTANCE) > oend {
-            let mlen = cmp::min(length, oend - op);
-            let copy_end = op + mlen;
-            if mlen > offset {
-                let mut o = dst.add(op);
-                let end = dst.add(copy_end);
-                while o < end {
-                    *o = *m;
-                    o = o.add(1);
-                    m = m.add(1);
-                }
-            } else {
-                ptr::copy_nonoverlapping(m, dst.add(op), mlen);
-            }
-            op = copy_end;
             if op == oend {
-                break;
+                break; // Partial decoding only.
             }
             continue;
         }
-
-        let mut o = dst.add(op);
-        if offset < 8 {
-            ptr::write_unaligned(o as *mut u32, 0);
-            *o = *m;
-            *o.add(1) = *m.add(1);
-            *o.add(2) = *m.add(2);
-            *o.add(3) = *m.add(3);
-            m = m.add(INC32TABLE[offset]);
-            ptr::copy_nonoverlapping(m, o.add(4), 4);
-            m = m.offset(-DEC64TABLE[offset]);
-        } else {
-            ptr::copy_nonoverlapping(m, o, 8);
-            m = m.add(8);
-        }
-        o = o.add(8);
-
-        if cpy.saturating_add(MATCH_SAFEGUARD_DISTANCE) > oend {
-            if cpy.saturating_add(LAST_LITERALS) > oend {
-                // Last LASTLITERALS bytes must be literals (uncompressed).
-                output_error!();
-            }
-            let o_copy_limit = dst.add(oend - (WILDCOPYLENGTH - 1));
-            if o < o_copy_limit {
-                wild_copy_8(o, m, o_copy_limit);
-                m = m.add(o_copy_limit.offset_from(o) as usize);
-                o = o_copy_limit;
-            }
-            let cpy_ptr = dst.add(cpy);
-            while o < cpy_ptr {
-                *o = *m;
-                o = o.add(1);
-                m = m.add(1);
-            }
-        } else {
-            ptr::copy_nonoverlapping(m, o, 8);
-            if length > 16 {
-                wild_copy_8(o.add(8), m.add(8), dst.add(cpy));
-            }
-        }
+        let m = dst.add(op).sub(offset) as *const u8;
+        memcpy_using_offset_base(dst.add(op), m, dst.add(cpy), offset);
         op = cpy;
     }
 
@@ -7361,6 +7346,7 @@ fn decompress_block(src: &[u8], dst: &mut [u8]) -> Option<usize> {
             0,
             ptr::null(),
             0,
+            0,
         )
     })
 }
@@ -7383,6 +7369,7 @@ fn decompress_block_with_dict(src: &[u8], dst: &mut [u8], dict: &[u8]) -> Option
             0,
             dict.as_ptr(),
             dict.len(),
+            0,
         )
     })
 }
@@ -7417,6 +7404,7 @@ fn decompress_block_partial_with_dict(
                 0,
                 ptr::null(),
                 0,
+                0,
             )
         } else {
             decompress_generic::<true, true>(
@@ -7427,6 +7415,7 @@ fn decompress_block_partial_with_dict(
                 0,
                 dict.as_ptr(),
                 dict.len(),
+                0,
             )
         }
     })
@@ -7575,16 +7564,12 @@ enum DStage {
     StoreFrameHeader,
     Init,
     GetBlockHeader,
-    StoreBlockHeader,
     CopyDirect,
     GetBlockChecksum,
     GetCBlock,
-    StoreCBlock,
     FlushOut,
     GetSuffix,
-    StoreSuffix,
     GetSFrameSize,
-    StoreSFrameSize,
     SkipSkippable,
 }
 
@@ -7602,12 +7587,13 @@ fn read_le32(src: &[u8]) -> u32 {
 }
 
 /// Upstream `LZ4F_resetDecompressionContext()`: back to `dstage_getFrameHeader`,
-/// dictionary forgotten, `skipChecksum` cleared, `frameRemainingSize` zeroed.
+/// dictionary forgotten, checksums enabled, `frameRemainingSize` zeroed.
 /// Internal buffers are kept for reuse, as upstream does.
 fn reset_decompression_ctx(ctx: &mut DecompressionCtx) {
     ctx.stage = DStage::GetFrameHeader;
     ctx.dictionary.clear();
-    ctx.skip_checksums = false;
+    ctx.skip_block_checksum = false;
+    ctx.skip_content_checksum = false;
     ctx.frame_remaining = 0;
 }
 
@@ -7648,7 +7634,7 @@ fn decompress_frame_block(src: &[u8], dst: &mut [u8], dict: &[u8]) -> Result<usi
 /// Translation of upstream `LZ4F_decodeHeader()` (lz4frame.c).
 ///
 /// `src` points at the beginning of the frame; `from_header` is true when
-/// `src` is the context's own `header` staging buffer. Updates the frame
+/// `src` is a copy of the context's own `header` staging buffer. Updates the frame
 /// info and stage; returns the number of bytes read from `src`.
 fn decode_frame_header(
     ctx: &mut DecompressionCtx,
@@ -7669,13 +7655,13 @@ fn decode_frame_header(
     let magic = read_le32(src);
     if magic & 0xFFFF_FFF0 == LZ4F_SKIPPABLE_MAGIC_MIN {
         ctx.skippable = true;
+        ctx.stage = DStage::GetSFrameSize;
         if from_header {
-            ctx.tmp_in_size = src.len();
-            ctx.tmp_in_target = 8;
-            ctx.stage = DStage::StoreSFrameSize;
+            // The beginning of the size field is already in `header[4..]`.
+            ctx.tmp_in_size = src.len() - 4;
             return Ok(src.len());
         }
-        ctx.stage = DStage::GetSFrameSize;
+        ctx.tmp_in_size = 0;
         return Ok(4);
     }
     if src[..4] != LZ4F_MAGIC {
@@ -7772,110 +7758,84 @@ fn expected_frame_header_len(src: &[u8]) -> Option<usize> {
     Some(len)
 }
 
-/// Decode a block header (the "decode block header" section of upstream
-/// `LZ4F_decompress`). Returns `Some(hint)` when the state machine must stop.
-fn decode_frame_block_header(
-    ctx: &mut DecompressionCtx,
-    block_header: u32,
-    dst_full: bool,
-    src_empty: bool,
-) -> Result<Option<usize>, usize> {
-    let next_cblock_size = (block_header & 0x7FFF_FFFF) as usize;
-    let crc_size = if ctx.block_checksum { LZ4F_BF_SIZE } else { 0 };
-    if block_header == 0 {
-        ctx.stage = DStage::GetSuffix;
-        return Ok(None);
-    }
-    if next_cblock_size > ctx.max_block {
-        return Err(ERROR_MAX_BLOCK_SIZE_INVALID);
-    }
-    if block_header & 0x8000_0000 != 0 {
-        ctx.tmp_in_target = next_cblock_size;
-        if ctx.block_checksum {
-            ctx.block_hasher = XxHash32::new(0);
-        }
-        ctx.stage = DStage::CopyDirect;
-        return Ok(None);
-    }
-    ctx.tmp_in_target = next_cblock_size + crc_size;
-    ctx.stage = DStage::GetCBlock;
-    if dst_full || src_empty {
-        return Ok(Some(LZ4F_BH_SIZE + next_cblock_size + crc_size));
-    }
-    Ok(None)
+/// The part of `LZ4F_endMarkFollows()` which matters here: when the end mark
+/// is already in the input, `skip` bytes ahead, no block follows and there is
+/// no need to save the history of linked blocks.
+fn end_mark_follows(src: &[u8], skip: usize) -> bool {
+    src.get(skip..skip + LZ4F_BH_SIZE) == Some(&[0; LZ4F_BH_SIZE])
 }
 
-/// Decode a complete compressed block (`block` holds `tmpInTarget` bytes,
-/// block checksum included). Decodes straight into `dst` when it can hold a
-/// full block, otherwise into `tmp_out` and switches to `dstage_flushOut`.
-/// Returns the number of bytes written into `dst`.
+/// Translation of upstream `LZ4F_gatherInput()`. Provides `buffer.len()`
+/// contiguous input bytes: directly from `src` if they are all available and
+/// none is buffered yet, otherwise accumulated into `buffer` over as many
+/// calls as needed. Returns `None` if the input is exhausted before.
+fn gather_input<'a>(
+    tmp_in_size: &mut usize,
+    buffer: &'a mut [u8],
+    src: &'a [u8],
+    sp: &mut usize,
+) -> Option<&'a [u8]> {
+    let wanted = buffer.len();
+    let available = &src[*sp..];
+    if *tmp_in_size == 0 && available.len() >= wanted {
+        *sp += wanted;
+        return Some(&available[..wanted]);
+    }
+    let n = cmp::min(wanted - *tmp_in_size, available.len());
+    buffer[*tmp_in_size..*tmp_in_size + n].copy_from_slice(&available[..n]);
+    *tmp_in_size += n;
+    *sp += n;
+    if *tmp_in_size < wanted {
+        return None;
+    }
+    *tmp_in_size = 0; // Ready for the next gathering.
+    Some(buffer)
+}
+
+/// Decode a complete compressed block (`block` includes the block checksum).
+/// Decodes straight into `dst` when it can hold a full block, otherwise into
+/// `tmp_out` and switches to `dstage_flushOut`. `rest` is the input after the
+/// block. Returns the number of bytes written into `dst`.
 fn decode_frame_cblock(
     ctx: &mut DecompressionCtx,
-    block: &[u8],
+    mut block: &[u8],
+    rest: &[u8],
     dst: &mut [u8],
 ) -> Result<usize, usize> {
-    let mut block_len = ctx.tmp_in_target;
     if ctx.block_checksum {
-        block_len -= 4;
-        let read_crc = read_le32(&block[block_len..]);
-        let calc_crc = xxhash32(&block[..block_len], 0);
-        if read_crc != calc_crc {
+        let (data, crc) = block.split_at(block.len() - LZ4F_BF_SIZE);
+        if !ctx.skip_block_checksum && read_le32(crc) != xxhash32(data, 0) {
             return Err(ERROR_BLOCK_CHECKSUM_INVALID);
         }
-        ctx.tmp_in_target = block_len;
-    }
-    let block = &block[..block_len];
-    let max_block = ctx.max_block;
-
-    if dst.len() >= max_block {
-        let out = &mut dst[..max_block];
-        let decoded = decompress_frame_block(block, out, decode_history(&ctx.dictionary))?;
-        let out = &out[..decoded];
-        if ctx.content_checksum && !ctx.skip_checksums {
-            ctx.content_hasher.update(out);
-        }
-        if ctx.content_size != 0 {
-            ctx.frame_remaining = ctx.frame_remaining.wrapping_sub(decoded as u64);
-        }
-        if !ctx.block_independent {
-            append_decode_history(&mut ctx.dictionary, out);
-        }
-        ctx.stage = DStage::GetBlockHeader;
-        return Ok(decoded);
+        block = data;
     }
 
-    let mut tmp_out = std::mem::take(&mut ctx.tmp_out);
-    let result = decompress_frame_block(
-        block,
-        &mut tmp_out[..max_block],
-        decode_history(&ctx.dictionary),
-    );
-    let decoded = match result {
-        Ok(n) => n,
-        Err(code) => {
-            ctx.tmp_out = tmp_out;
-            return Err(code);
-        }
-    };
-    let out = &tmp_out[..decoded];
-    if ctx.content_checksum && !ctx.skip_checksums {
+    let direct = dst.len() >= ctx.max_block;
+    let out = if direct { dst } else { &mut ctx.tmp_out[..] };
+    let out = &mut out[..ctx.max_block];
+    let decoded = decompress_frame_block(block, out, decode_history(&ctx.dictionary))?;
+    let out = &out[..decoded];
+    if ctx.content_checksum && !ctx.skip_content_checksum {
         ctx.content_hasher.update(out);
     }
     if ctx.content_size != 0 {
         ctx.frame_remaining = ctx.frame_remaining.wrapping_sub(decoded as u64);
     }
-    if !ctx.block_independent {
+    if !ctx.block_independent && !(direct && end_mark_follows(rest, 0)) {
         append_decode_history(&mut ctx.dictionary, out);
     }
-    ctx.tmp_out = tmp_out;
+    if direct {
+        ctx.stage = DStage::GetBlockHeader;
+        return Ok(decoded);
+    }
     ctx.tmp_out_size = decoded;
     ctx.tmp_out_start = 0;
     ctx.stage = DStage::FlushOut;
     Ok(0)
 }
 
-/// Translation of the upstream `LZ4F_decompress()` state machine
-/// (lz4frame.c). Returns `(srcConsumed, dstWritten, nextSrcSizeHint)`.
+/// Translation of the upstream `LZ4F_decompress()` (lz4frame.c). Returns
+/// `(srcConsumed, dstWritten, nextSrcSizeHint or error code)`.
 ///
 /// Linked-block history is kept in `ctx.dictionary` (owned), so upstream's
 /// post-loop "preserve history within tmpOut" step and `stableDst` have no
@@ -7884,34 +7844,45 @@ fn frame_decompress(
     ctx: &mut DecompressionCtx,
     dst: &mut [u8],
     src: &[u8],
-) -> Result<(usize, usize, usize), usize> {
-    let mut sp = 0usize;
-    let mut dp = 0usize;
-    let mut hint = 1usize;
+) -> (usize, usize, usize) {
+    let mut sp = 0;
+    let mut dp = 0;
+    let result = frame_decompress_stages(ctx, dst, src, &mut sp, &mut dp);
+    (sp, dp, result.unwrap_or_else(|code| code))
+}
 
+/// The state machine of `LZ4F_decompress()`. `sp` and `dp` are the positions
+/// in the input and output, also valid after an error.
+fn frame_decompress_stages(
+    ctx: &mut DecompressionCtx,
+    dst: &mut [u8],
+    src: &[u8],
+    sp: &mut usize,
+    dp: &mut usize,
+) -> Result<usize, usize> {
     loop {
         match ctx.stage {
             DStage::GetFrameHeader => {
-                if src.len() - sp >= LZ4F_MAX_FH_SIZE {
-                    sp += decode_frame_header(ctx, &src[sp..], false)?;
+                if src.len() - *sp >= LZ4F_MAX_FH_SIZE {
+                    *sp += decode_frame_header(ctx, &src[*sp..], false)?;
                     continue;
                 }
                 ctx.tmp_in_size = 0;
-                if src.len() == sp {
-                    return Ok((sp, dp, LZ4F_MIN_FH_SIZE));
+                if src.len() == *sp {
+                    return Ok(LZ4F_MIN_FH_SIZE);
                 }
                 ctx.tmp_in_target = LZ4F_MIN_FH_SIZE;
                 ctx.stage = DStage::StoreFrameHeader;
             }
 
             DStage::StoreFrameHeader => {
-                let n = cmp::min(ctx.tmp_in_target - ctx.tmp_in_size, src.len() - sp);
-                ctx.header[ctx.tmp_in_size..ctx.tmp_in_size + n].copy_from_slice(&src[sp..sp + n]);
+                let n = cmp::min(ctx.tmp_in_target - ctx.tmp_in_size, src.len() - *sp);
+                ctx.header[ctx.tmp_in_size..ctx.tmp_in_size + n]
+                    .copy_from_slice(&src[*sp..*sp + n]);
                 ctx.tmp_in_size += n;
-                sp += n;
+                *sp += n;
                 if ctx.tmp_in_size < ctx.tmp_in_target {
-                    hint = (ctx.tmp_in_target - ctx.tmp_in_size) + LZ4F_BH_SIZE;
-                    break;
+                    return Ok((ctx.tmp_in_target - ctx.tmp_in_size) + LZ4F_BH_SIZE);
                 }
                 let header = ctx.header;
                 let target = ctx.tmp_in_target;
@@ -7936,229 +7907,142 @@ fn frame_decompress(
             }
 
             DStage::GetBlockHeader => {
-                if src.len() - sp >= LZ4F_BH_SIZE {
-                    let block_header = read_le32(&src[sp..]);
-                    sp += LZ4F_BH_SIZE;
-                    if let Some(h) = decode_frame_block_header(
-                        ctx,
-                        block_header,
-                        dp == dst.len(),
-                        sp == src.len(),
-                    )? {
-                        hint = h;
-                        break;
+                let buffer = &mut ctx.tmp_in[..LZ4F_BH_SIZE];
+                let Some(input) = gather_input(&mut ctx.tmp_in_size, buffer, src, sp) else {
+                    return Ok(LZ4F_BH_SIZE - ctx.tmp_in_size);
+                };
+                let block_header = read_le32(input);
+                let block_size = (block_header & 0x7FFF_FFFF) as usize;
+                if block_header == 0 {
+                    ctx.stage = DStage::GetSuffix;
+                    continue;
+                }
+                if block_size > ctx.max_block {
+                    return Err(ERROR_MAX_BLOCK_SIZE_INVALID);
+                }
+                if block_header & 0x8000_0000 != 0 {
+                    ctx.tmp_in_target = block_size;
+                    if ctx.block_checksum {
+                        ctx.block_hasher = XxHash32::new(0);
                     }
-                } else {
-                    ctx.tmp_in_size = 0;
-                    ctx.stage = DStage::StoreBlockHeader;
+                    ctx.stage = DStage::CopyDirect;
+                    continue;
                 }
-            }
-
-            DStage::StoreBlockHeader => {
-                let n = cmp::min(LZ4F_BH_SIZE - ctx.tmp_in_size, src.len() - sp);
-                ctx.tmp_in[ctx.tmp_in_size..ctx.tmp_in_size + n].copy_from_slice(&src[sp..sp + n]);
-                sp += n;
-                ctx.tmp_in_size += n;
-                if ctx.tmp_in_size < LZ4F_BH_SIZE {
-                    hint = LZ4F_BH_SIZE - ctx.tmp_in_size;
-                    break;
-                }
-                let block_header = read_le32(&ctx.tmp_in);
-                if let Some(h) =
-                    decode_frame_block_header(ctx, block_header, dp == dst.len(), sp == src.len())?
-                {
-                    hint = h;
-                    break;
+                ctx.tmp_in_target = block_size + ctx.block_checksum_size();
+                ctx.stage = DStage::GetCBlock;
+                if *dp == dst.len() || *sp == src.len() {
+                    return Ok(LZ4F_BH_SIZE + ctx.tmp_in_target);
                 }
             }
 
             DStage::CopyDirect => {
-                let n = cmp::min(ctx.tmp_in_target, cmp::min(src.len() - sp, dst.len() - dp));
-                if n > 0 {
-                    let chunk = &src[sp..sp + n];
-                    dst[dp..dp + n].copy_from_slice(chunk);
-                    if !ctx.skip_checksums {
-                        if ctx.block_checksum {
-                            ctx.block_hasher.update(chunk);
-                        }
-                        if ctx.content_checksum {
-                            ctx.content_hasher.update(chunk);
-                        }
-                    }
-                    if ctx.content_size != 0 {
-                        ctx.frame_remaining = ctx.frame_remaining.wrapping_sub(n as u64);
-                    }
-                    if !ctx.block_independent {
-                        append_decode_history(&mut ctx.dictionary, chunk);
-                    }
-                    sp += n;
-                    dp += n;
+                let n = ctx.tmp_in_target.min(src.len() - *sp).min(dst.len() - *dp);
+                let chunk = &src[*sp..*sp + n];
+                dst[*dp..*dp + n].copy_from_slice(chunk);
+                *sp += n;
+                *dp += n;
+                if ctx.block_checksum && !ctx.skip_block_checksum {
+                    ctx.block_hasher.update(chunk);
                 }
-                if n == ctx.tmp_in_target {
-                    if ctx.block_checksum {
-                        ctx.tmp_in_size = 0;
-                        ctx.stage = DStage::GetBlockChecksum;
+                if ctx.content_checksum && !ctx.skip_content_checksum {
+                    ctx.content_hasher.update(chunk);
+                }
+                if ctx.content_size != 0 {
+                    ctx.frame_remaining = ctx.frame_remaining.wrapping_sub(n as u64);
+                }
+                let done = n == ctx.tmp_in_target;
+                let crc_size = ctx.block_checksum_size();
+                if !ctx.block_independent && !(done && end_mark_follows(&src[*sp..], crc_size)) {
+                    append_decode_history(&mut ctx.dictionary, chunk);
+                }
+                if done {
+                    ctx.stage = if ctx.block_checksum {
+                        DStage::GetBlockChecksum
                     } else {
-                        ctx.stage = DStage::GetBlockHeader;
-                    }
+                        DStage::GetBlockHeader
+                    };
                     continue;
                 }
                 ctx.tmp_in_target -= n;
-                hint = ctx.tmp_in_target
-                    + if ctx.block_checksum { LZ4F_BF_SIZE } else { 0 }
-                    + LZ4F_BH_SIZE;
-                break;
+                return Ok(ctx.tmp_in_target + crc_size + LZ4F_BH_SIZE);
             }
 
             DStage::GetBlockChecksum => {
-                let read_crc;
-                if src.len() - sp >= 4 && ctx.tmp_in_size == 0 {
-                    read_crc = read_le32(&src[sp..]);
-                    sp += 4;
-                } else {
-                    let n = cmp::min(4 - ctx.tmp_in_size, src.len() - sp);
-                    ctx.header[ctx.tmp_in_size..ctx.tmp_in_size + n]
-                        .copy_from_slice(&src[sp..sp + n]);
-                    ctx.tmp_in_size += n;
-                    sp += n;
-                    if ctx.tmp_in_size < 4 {
-                        break;
-                    }
-                    read_crc = read_le32(&ctx.header);
-                }
-                if !ctx.skip_checksums && read_crc != ctx.block_hasher.digest() {
+                let buffer = &mut ctx.tmp_in[..LZ4F_BF_SIZE];
+                let Some(input) = gather_input(&mut ctx.tmp_in_size, buffer, src, sp) else {
+                    return Ok(LZ4F_BF_SIZE - ctx.tmp_in_size + LZ4F_BH_SIZE);
+                };
+                if !ctx.skip_block_checksum && read_le32(input) != ctx.block_hasher.digest() {
                     return Err(ERROR_BLOCK_CHECKSUM_INVALID);
                 }
                 ctx.stage = DStage::GetBlockHeader;
             }
 
             DStage::GetCBlock => {
-                if src.len() - sp < ctx.tmp_in_target {
-                    ctx.tmp_in_size = 0;
-                    ctx.stage = DStage::StoreCBlock;
-                    continue;
-                }
-                let block = &src[sp..sp + ctx.tmp_in_target];
-                sp += ctx.tmp_in_target;
-                dp += decode_frame_cblock(ctx, block, &mut dst[dp..])?;
-            }
-
-            DStage::StoreCBlock => {
-                let n = cmp::min(ctx.tmp_in_target - ctx.tmp_in_size, src.len() - sp);
-                ctx.tmp_in[ctx.tmp_in_size..ctx.tmp_in_size + n].copy_from_slice(&src[sp..sp + n]);
-                ctx.tmp_in_size += n;
-                sp += n;
-                if ctx.tmp_in_size < ctx.tmp_in_target {
-                    hint = (ctx.tmp_in_target - ctx.tmp_in_size)
-                        + if ctx.block_checksum { LZ4F_BF_SIZE } else { 0 }
-                        + LZ4F_BH_SIZE;
-                    break;
-                }
-                let tmp_in = std::mem::take(&mut ctx.tmp_in);
-                let target = ctx.tmp_in_target;
-                let result = decode_frame_cblock(ctx, &tmp_in[..target], &mut dst[dp..]);
+                let mut tmp_in = std::mem::take(&mut ctx.tmp_in);
+                let buffer = &mut tmp_in[..ctx.tmp_in_target];
+                let result = gather_input(&mut ctx.tmp_in_size, buffer, src, sp)
+                    .map(|block| decode_frame_cblock(ctx, block, &src[*sp..], &mut dst[*dp..]));
                 ctx.tmp_in = tmp_in;
-                dp += result?;
+                match result {
+                    Some(written) => *dp += written?,
+                    None => return Ok(ctx.tmp_in_target - ctx.tmp_in_size + LZ4F_BH_SIZE),
+                }
             }
 
             DStage::FlushOut => {
-                let n = cmp::min(ctx.tmp_out_size - ctx.tmp_out_start, dst.len() - dp);
-                dst[dp..dp + n]
+                let n = cmp::min(ctx.tmp_out_size - ctx.tmp_out_start, dst.len() - *dp);
+                dst[*dp..*dp + n]
                     .copy_from_slice(&ctx.tmp_out[ctx.tmp_out_start..ctx.tmp_out_start + n]);
                 ctx.tmp_out_start += n;
-                dp += n;
-                if ctx.tmp_out_start == ctx.tmp_out_size {
-                    ctx.stage = DStage::GetBlockHeader;
-                    continue;
+                *dp += n;
+                if ctx.tmp_out_start < ctx.tmp_out_size {
+                    return Ok(LZ4F_BH_SIZE);
                 }
-                hint = LZ4F_BH_SIZE;
-                break;
+                ctx.stage = DStage::GetBlockHeader;
             }
 
             DStage::GetSuffix => {
                 if ctx.frame_remaining != 0 {
                     return Err(ERROR_FRAME_SIZE_WRONG);
                 }
-                if !ctx.content_checksum {
-                    hint = 0;
-                    reset_decompression_ctx(ctx);
-                    break;
+                if ctx.content_checksum {
+                    let buffer = &mut ctx.tmp_in[..4];
+                    let Some(input) = gather_input(&mut ctx.tmp_in_size, buffer, src, sp) else {
+                        return Ok(4 - ctx.tmp_in_size);
+                    };
+                    if !ctx.skip_content_checksum && read_le32(input) != ctx.content_hasher.digest()
+                    {
+                        return Err(ERROR_CHECKSUM_INVALID);
+                    }
                 }
-                if src.len() - sp < 4 {
-                    ctx.tmp_in_size = 0;
-                    ctx.stage = DStage::StoreSuffix;
-                    continue;
-                }
-                let read_crc = read_le32(&src[sp..]);
-                sp += 4;
-                if !ctx.skip_checksums && read_crc != ctx.content_hasher.digest() {
-                    return Err(ERROR_CHECKSUM_INVALID);
-                }
-                hint = 0;
                 reset_decompression_ctx(ctx);
-                break;
-            }
-
-            DStage::StoreSuffix => {
-                let n = cmp::min(4 - ctx.tmp_in_size, src.len() - sp);
-                ctx.tmp_in[ctx.tmp_in_size..ctx.tmp_in_size + n].copy_from_slice(&src[sp..sp + n]);
-                sp += n;
-                ctx.tmp_in_size += n;
-                if ctx.tmp_in_size < 4 {
-                    hint = 4 - ctx.tmp_in_size;
-                    break;
-                }
-                let read_crc = read_le32(&ctx.tmp_in);
-                if !ctx.skip_checksums && read_crc != ctx.content_hasher.digest() {
-                    return Err(ERROR_CHECKSUM_INVALID);
-                }
-                hint = 0;
-                reset_decompression_ctx(ctx);
-                break;
+                return Ok(0);
             }
 
             DStage::GetSFrameSize => {
-                if src.len() - sp >= 4 {
-                    let size = read_le32(&src[sp..]);
-                    sp += 4;
-                    ctx.content_size = u64::from(size);
-                    ctx.tmp_in_target = size as usize;
-                    ctx.stage = DStage::SkipSkippable;
-                } else {
-                    ctx.tmp_in_size = 4;
-                    ctx.tmp_in_target = 8;
-                    ctx.stage = DStage::StoreSFrameSize;
-                }
-            }
-
-            DStage::StoreSFrameSize => {
-                let n = cmp::min(ctx.tmp_in_target - ctx.tmp_in_size, src.len() - sp);
-                ctx.header[ctx.tmp_in_size..ctx.tmp_in_size + n].copy_from_slice(&src[sp..sp + n]);
-                sp += n;
-                ctx.tmp_in_size += n;
-                if ctx.tmp_in_size < ctx.tmp_in_target {
-                    hint = ctx.tmp_in_target - ctx.tmp_in_size;
-                    break;
-                }
-                let size = read_le32(&ctx.header[4..]);
+                let buffer = &mut ctx.header[4..8];
+                let Some(input) = gather_input(&mut ctx.tmp_in_size, buffer, src, sp) else {
+                    return Ok(4 - ctx.tmp_in_size);
+                };
+                let size = read_le32(input);
                 ctx.content_size = u64::from(size);
                 ctx.tmp_in_target = size as usize;
                 ctx.stage = DStage::SkipSkippable;
             }
 
             DStage::SkipSkippable => {
-                let n = cmp::min(ctx.tmp_in_target, src.len() - sp);
-                sp += n;
+                let n = cmp::min(ctx.tmp_in_target, src.len() - *sp);
+                *sp += n;
                 ctx.tmp_in_target -= n;
-                hint = ctx.tmp_in_target;
-                if hint == 0 {
+                if ctx.tmp_in_target == 0 {
+                    // Frame fully skipped: prepare for a new frame.
                     reset_decompression_ctx(ctx);
                 }
-                break;
+                return Ok(ctx.tmp_in_target);
             }
         }
     }
-    Ok((sp, dp, hint))
 }
 
 /// Reconstruct an `LZ4F_frameInfo_t` from the decompression context, for
@@ -8441,7 +8325,7 @@ mod tests {
                 (
                     ERROR_DST_TOO_SMALL,
                     11,
-                    b"ERROR_dstMaxSize_tooSmall".as_slice(),
+                    b"ERROR_dstCapacity_tooSmall".as_slice(),
                 ),
                 (
                     ERROR_BAD_HEADER,
@@ -9334,7 +9218,7 @@ mod tests {
 
     #[test]
     fn decoder_ring_buffer_size_matches_upstream_boundaries() {
-        let overhead = (LZ4_DISTANCE_MAX + 1 + 14) as c_int;
+        let overhead = (LZ4_DISTANCE_MAX + 1 + 64) as c_int;
         assert_eq!(LZ4_decoderRingBufferSize(-1), 0);
         assert_eq!(LZ4_decoderRingBufferSize(0), overhead + 16);
         assert_eq!(LZ4_decoderRingBufferSize(15), overhead + 16);
@@ -9890,7 +9774,7 @@ mod tests {
                 assert_eq!(
                     LZ4_decompress_safe_continue(
                         stream,
-                        b"\0".as_ptr().cast(),
+                        [0u8].as_ptr().cast(),
                         ptr::null_mut(),
                         1,
                         0
@@ -9903,7 +9787,7 @@ mod tests {
                     assert_eq!(n, 12);
                     assert_eq!(&out[100..112], b"abcdefguvwxy");
                 } else {
-                    assert_eq!(n, -4);
+                    assert_eq!(n, -3);
                 }
                 LZ4_freeStreamDecode(stream);
             }
@@ -11762,27 +11646,7 @@ mod tests {
                     & 0x7FFF_FFFF) as usize;
             bad_block[header_len + 4 + block_len] ^= 0x80;
             assert_corrupt_frame_fails("block checksum", &bad_block, input.len());
-            // Upstream always verifies the checksum of a compressed block.
-            let mut dctx = LZ4FDecompressionContext(ptr::null_mut());
-            assert_eq!(LZ4F_createDecompressionContext(&mut dctx, LZ4F_VERSION), 0);
-            let options = LZ4FDecompressOptions {
-                stable_dst: 0,
-                skipChecksums: 1,
-                reserved: [0; 2],
-            };
-            let mut output = vec![0; input.len()];
-            assert_eq!(
-                LZ4F_decompress(
-                    dctx,
-                    output.as_mut_ptr(),
-                    &mut output.len(),
-                    bad_block.as_ptr(),
-                    &mut bad_block.len(),
-                    &options
-                ),
-                ERROR_BLOCK_CHECKSUM_INVALID
-            );
-            LZ4F_freeDecompressionContext(dctx);
+            assert_corrupt_frame_decodes_with_skip_checksums("block checksum", &bad_block, &input);
 
             let mut bad_content = encoded;
             let last = bad_content.len() - 1;
@@ -12027,7 +11891,7 @@ mod tests {
                     frame.extend_from_slice(b"abc");
                     frame
                 },
-                1,
+                8,
                 3,
             );
 

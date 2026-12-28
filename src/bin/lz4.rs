@@ -11,8 +11,7 @@
 //! diverge from this crate's library defaults). The CLI chooses the smallest
 //! block size that fits the input, up to 4 MiB. It uses independent blocks,
 //! content checksum enabled, block checksum disabled, no content-size
-//! field, and a level-to-mode remap where levels `0`, `1`, `2` use fast
-//! mode and level `3+` uses HC. See `CLAUDE.md` and
+//! field. Levels `0` and `1` use fast mode, level `2` and above use HC. See
 //! `upstream/lz4/programs/lz4.1.md` for full upstream behaviour.
 
 use std::ffi::OsStr;
@@ -54,7 +53,7 @@ struct Cli {
     #[arg(short = 'f', long = "force")]
     force: bool,
 
-    /// Compression level, 0-12. Levels 3-12 use high compression.
+    /// Compression level, 0-12. Levels 2-12 use high compression.
     #[arg(short = 'l', long = "level", default_value_t = 0)]
     level: u32,
 
@@ -253,11 +252,9 @@ fn compress(reader: &mut dyn Read, writer: &mut dyn Write, level: u32) -> io::Re
         used += n;
     }
 
-    // Match the system lz4 1.9.4 CLI's fast-mode mapping at levels 0 through 2.
-    let effective_level = if level < 3 { 0 } else { level };
     let mut builder = lz4::EncoderBuilder::new();
     builder
-        .level(effective_level)
+        .level(level)
         .block_size(cli_block_size(used))
         .block_mode(BlockMode::Independent)
         .block_checksum(BlockChecksum::NoBlockChecksum)
