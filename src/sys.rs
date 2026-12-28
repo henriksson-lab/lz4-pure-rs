@@ -6290,11 +6290,9 @@ fn find_hc_wider_match<
     // No match can be longer, so the search can stop there.
     let max_len = match_limit - low_limit;
     let pattern = read_u32(&src[ip..]);
-    // Levels 9 and 10 require runs of at least 24 equal bytes. The
-    // optimal parser (level 10) revisits runs often enough to check
-    // eligibility once per search. Level 9 checks lazily at a unit link.
+    // Levels 9 and 10 only analyze runs of at least 24 equal bytes.
     const MIN_RUN: usize = 24;
-    let repeated_pattern = if CHAIN_SWAP && SEARCHES <= 256 {
+    let repeated_pattern = if SEARCHES <= 256 {
         pattern == u32::from_ne_bytes([pattern as u8; MINMATCH])
             && match_limit - ip >= MIN_RUN
             && src[ip..].starts_with(&[pattern as u8; MIN_RUN])
@@ -6393,8 +6391,9 @@ fn find_hc_wider_match<
             && match_chain_pos == 0
         {
             if src_pattern_len == 0 {
-                src_pattern_len =
-                    MINMATCH + count_pattern(src, ip + MINMATCH, match_limit, pattern);
+                // Skip the bytes already checked at the start of this search.
+                let known = if SEARCHES <= 256 { MIN_RUN } else { MINMATCH };
+                src_pattern_len = known + count_pattern(src, ip + known, match_limit, pattern);
             }
             let match_candidate = candidate - 1;
             // Upstream's `LZ4HC_protectDictEnd` guards the repeated-pattern
@@ -6407,8 +6406,7 @@ fn find_hc_wider_match<
             // U32 wrap produces a value >= 3 in that case).
             let protect_dict_end = |pos: usize| pos >= prefix_base || pos + MINMATCH <= prefix_base;
             let lowest = (lowest_log - offset) as usize;
-            if (CHAIN_SWAP || src_pattern_len >= MIN_RUN)
-                && protect_dict_end(match_candidate)
+            if protect_dict_end(match_candidate)
                 && match_candidate >= lowest
                 && match_candidate + MINMATCH <= src.len()
                 && read_u32_ptr(unsafe { src.as_ptr().add(match_candidate) }) == pattern
@@ -6500,51 +6498,20 @@ fn is_repeated_pattern(pattern: u32) -> bool {
     (pattern & 0xffff) == (pattern >> 16) && (pattern & 0xff) == (pattern >> 24)
 }
 
-/// Forward-count bytes in `src` starting at `pos` that continue a repeated
-/// pattern. Mirrors upstream `LZ4HC_countPattern` (lz4hc.c:851): `pattern`
-/// must be a length-1, length-2, or length-4 repeat. Returns the number of
-/// matching bytes (capped at `limit - pos`).
-#[inline]
-fn count_pattern(src: &[u8], mut pos: usize, limit: usize, pattern: u32) -> usize {
-    let byte = pattern as u8;
-    let start = pos;
-    while pos < limit && src[pos] == byte {
-        pos += 1;
-    }
-    pos - start
+/// The preceding byte already matches the pattern. Equal adjacent
+/// bytes extend the same run, so reuse the word-at-a-time match counter.
+#[inline(always)]
+fn count_pattern(src: &[u8], pos: usize, limit: usize, pattern: u32) -> usize {
+    debug_assert_eq!(src[pos - 1], pattern as u8);
+    count_match(src, pos, pos - 1, limit)
 }
 
-/// Backward-count bytes preceding `pos` that continue a repeated pattern.
-/// Mirrors upstream `LZ4HC_reverseCountPattern` (lz4hc.c:884): `pattern` must
-/// be a length-1, length-2, or length-4 repeat, read using natural platform
-/// endianness. The bulk loop reads 4 bytes at a time, which is correct for
-/// length-4 repeats (e.g. `0xAABBCCDD`) where a per-byte walk would miss
-/// matches that align on 4-byte boundaries.
-fn reverse_count_pattern(src: &[u8], mut pos: usize, low_limit: usize, pattern: u32) -> usize {
-    let start = pos;
-    // Upstream takes `(BYTE*)(&pattern) + 3` then walks down — i.e. the byte
-    // at the highest memory address of the u32, regardless of host endianness.
-    // `to_ne_bytes()` preserves that memory order.
-    let pattern_bytes = pattern.to_ne_bytes();
-    while pos >= low_limit + 4 {
-        let prev = read_u32_ptr(unsafe { src.as_ptr().add(pos - 4) });
-        if prev != pattern {
-            break;
-        }
-        pos -= 4;
-    }
-    let mut tail_idx = 3usize;
-    while pos > low_limit {
-        if src[pos - 1] != pattern_bytes[tail_idx] {
-            break;
-        }
-        pos -= 1;
-        if tail_idx == 0 {
-            break;
-        }
-        tail_idx -= 1;
-    }
-    start - pos
+/// The byte at pos belongs to the run. Compare adjacent bytes back
+/// to the start of the search window.
+#[inline(always)]
+fn reverse_count_pattern(src: &[u8], pos: usize, low_limit: usize, pattern: u32) -> usize {
+    debug_assert_eq!(src[pos], pattern as u8);
+    count_back(src, pos + 1, pos, low_limit + 1)
 }
 
 /// Count the number of bytes matching immediately *before* `ip` and
@@ -13343,6 +13310,28 @@ mod tests {
                     &expected,
                     "level {level}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn hc_run_counters_stop_at_mismatches_and_window_edges() {
+        for byte in [0u8, 0x80, 0xff] {
+            let pattern = u32::from_ne_bytes([byte; 4]);
+            for len in 0..=32 {
+                let mut src = [byte; 40];
+                src[1] = !byte;
+                src[2 + len + MINMATCH] = !byte;
+                for limit in 0..=len + 2 {
+                    assert_eq!(
+                        count_pattern(&src, 2 + MINMATCH, 2 + MINMATCH + limit, pattern),
+                        len.min(limit)
+                    );
+                    assert_eq!(
+                        reverse_count_pattern(&src, 2 + len, 2 + len - limit, pattern),
+                        len.min(limit)
+                    );
+                }
             }
         }
     }
