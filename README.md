@@ -2,10 +2,11 @@
 
 Pure Rust LZ4 library with the same public API as `lz4-rs`.
 
-Translated from upstream LZ4 v1.11.1. Compressed blocks and frames match this
-version on the tested inputs. Compared with v1.10.0, they differ for the fast mode,
-for HC levels 2 and 10 to 12, and in rare cases for streams at other levels. All versions can decode them.
+Translated from [LZ4 v1.12.0](https://github.com/lz4/lz4/tree/36f36d0f3e59668936da3d2b3a48e85cd1613062).
+The block and frame formats remain compatible with earlier releases. Compared
+with v1.11.1, HC levels 9 and 10 and linked frames can produce different bytes.
 
+* 2026-12-28: Updated to LZ4 v1.12.0. Added incomplete block decoding, progressive frame decoding, selective checksum controls and the new CLI defaults.
 * 2026-12-28: Translation of LZ4 v1.11.1 (before: commit `9da37b2eebf082bfab6e57c49be71cc41119a40d`, between v1.10.0 and v1.11.0)
 * 2026-08-01: Added CI
 * 2026-06-14: one difference in output fixed
@@ -49,6 +50,12 @@ cargo run --features cli --bin lz4 -- -f input output.lz4
 cargo run --features cli --bin lz4 -- -d output.lz4 restored
 ```
 
+The CLI uses linked 256 KiB blocks by default and independent blocks for
+inputs shorter than 256 KiB. Linked jobs restart every 512 KiB with 64 KiB of
+history. Use `--no-frame-crc` to skip content checksums while retaining block
+checksums, or `--no-crc` to skip both. Test multiple inputs with `-t`.
+Symbolic link inputs require `-f`.
+
 ## Testing
 
 Frame and block output is format-compatible with upstream LZ4 on the tested
@@ -57,12 +64,11 @@ compression, dictionary compression, frame compression, and HC compression, plus
 negative frame tests for malformed headers, checksums, content-size mismatches,
 oversized block headers, linked blocks, and skippable frames.
 
-With the upstream v1.11.1 sources in `upstream/lz4-1.11.1`, run
+With the upstream v1.12.0 sources in `upstream/lz4-1.12.0`, run
 `tools/check_frame_compression.sh` on Linux to compare frame lengths, output
-hashes, bounds, errors, and streaming block bytes from the C and Rust implementations.
+hashes, bounds, errors, streaming block bytes and progressive decode boundaries.
 Set `LZ4_REFERENCE_DIR` to select another checkout. The script falls back to
-`upstream/lz4` if the versioned directory is absent. Older versions can produce
-different bytes.
+`upstream/lz4` if the versioned directory is absent. The progressive checks require v1.12.0 APIs.
 
 `tools/lz4_perf_check.sh` compares the release CLI against the installed system
 `lz4` on generated random, zero-filled, source-like, JSON/log-like, FASTA-like,
@@ -72,13 +78,14 @@ default compression across every corpus input and for HC9-HC12 on
 `source-repeat`, then validates both implementations can decode each other's
 output. Set
 `LZ4_PURE_PARITY_SWEEP=1` to additionally byte-compare default plus levels 1
-through 12 across the full corpus (Rust `-l N`, system `-N`). As of April 25,
-2026, that sweep matched system `lz4 1.9.4` for every tested corpus input and
-level.
+through 12 across the full corpus (Rust `-l N`, system `-N`). With
+`SYSTEM_LZ4=upstream/lz4-1.12.0/lz4`, all 117 comparisons matched v1.12.0.
+The Rust CLI runs synchronously. Multithreaded C was substantially faster
+on the repeated-source HC benchmarks.
 
-### Speed vs original `lz4 1.9.4` (3-run median)
+### Historical speed vs original `lz4 1.9.4` (3-run median)
 
-Original benchmark baseline: this translation comes from upstream commit
+The historical benchmarks used a translation of upstream commit
 `9da37b2eebf082bfab6e57c49be71cc41119a40d`, and the benchmark target was the
 installed original `lz4 1.9.4` CLI.
 
@@ -100,9 +107,8 @@ sizes are byte-identical to system at every level shown. The speed column is
 below `1.00x` mean Rust was slower. Several entries are short enough that one
 scheduler tick changes the result, so treat single-digit differences as parity.
 
-The numbers below are from before the translation of LZ4 v1.11.1. The compressed
-sizes at fast levels and at levels 2, 10, 11 and 12 are now those of v1.11.1, so
-the byte comparison needs a system `lz4` of that version.
+The following numbers predate the v1.11.1 and v1.12.0 ports. They describe the
+older CLI settings and compressed output.
 
 **Compression:**
 
