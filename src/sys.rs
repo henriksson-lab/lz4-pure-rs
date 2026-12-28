@@ -3150,15 +3150,6 @@ impl HcStreamCtx {
         self.history_len = keep + n;
     }
 
-    /// `LZ4_initStreamHC()`, but keep the parameters.
-    fn init_stream(&mut self) {
-        let level = self.compression_level;
-        let favor_dec_speed = self.favor_dec_speed;
-        unsafe { Self::init_raw(self) };
-        self.compression_level = level;
-        self.favor_dec_speed = favor_dec_speed;
-    }
-
     /// `LZ4HC_init_internal()`: restart the window at `start`. The attached
     /// dictionary (if any) is unaffected.
     fn init_internal(&mut self, start: usize) {
@@ -3166,7 +3157,6 @@ impl HcStreamCtx {
         let mut new_starting_offset = self.prefix_len().wrapping_add(self.dict_limit);
         if new_starting_offset > (1 << 30) {
             self.tables.hash.fill(0);
-            self.tables.chain.fill(LZ4_DISTANCE_MAX as u16);
             new_starting_offset = 0;
         }
         new_starting_offset += 64 * 1024;
@@ -3228,7 +3218,13 @@ impl HcStreamCtx {
     /// `LZ4_loadDictHC()`: restart the stream with a dictionary of at most
     /// 64 KB, which lies at address `addr`.
     fn load_dict(&mut self, addr: usize, dict: &[u8]) {
-        self.init_stream();
+        // LZ4_initStreamHC clears only the hash table on reuse. Insertion
+        // writes each chain link before making it reachable from a hash.
+        self.tables.hash.fill(0);
+        self.attached_dictionary = false;
+        self.prefix_start = 0;
+        self.end = 0;
+        self.dict_limit = 0;
         self.init_internal(addr);
         self.end = addr.wrapping_add(dict.len());
         self.append_history(dict);
@@ -4839,24 +4835,26 @@ fn hc_compress(
     if is_mid_level(level) {
         return hc_compress_mid(window, full, dst, start, fill);
     }
-    let (written, consumed) = match (normalize_hc_level(level), favor_dec_speed) {
-        (3, _) => hc_compress_chain::<4, false>(window, full, dst, start, fill),
-        (4, _) => hc_compress_chain::<8, false>(window, full, dst, start, fill),
-        (5, _) => hc_compress_chain::<16, false>(window, full, dst, start, fill),
-        (6, _) => hc_compress_chain::<32, false>(window, full, dst, start, fill),
-        (7, _) => hc_compress_chain::<64, false>(window, full, dst, start, fill),
-        (8, _) => hc_compress_chain::<128, false>(window, full, dst, start, fill),
-        (9, _) => hc_compress_chain::<256, true>(window, full, dst, start, fill),
-        (10, false) => hc_compress_optimal::<96, 1, 64, false>(window, full, dst, start, fill),
-        (10, true) => hc_compress_optimal::<96, 1, 64, true>(window, full, dst, start, fill),
-        (11, false) => hc_compress_optimal::<512, 2, 128, false>(window, full, dst, start, fill),
-        (11, true) => hc_compress_optimal::<512, 2, 128, true>(window, full, dst, start, fill),
-        (_, false) => hc_compress_optimal::<16_384, 64, { LZ4_OPT_NUM - 1 }, false>(
-            window, full, dst, start, fill,
-        ),
-        (_, true) => hc_compress_optimal::<16_384, 64, { LZ4_OPT_NUM - 1 }, true>(
-            window, full, dst, start, fill,
-        ),
+    // Upstream's noExtDictHc path also covers a contiguous history prefix.
+    // Dispatch once per block so the chain search can omit dictionary checks.
+    let no_ext = window.base == 0 && window.attached.is_none();
+    let level = normalize_hc_level(level);
+    let (written, consumed) = match (level, no_ext) {
+        (3..=8, true) => {
+            hc_compress_chain::<false, true>(window, full, dst, start, fill, 1 << (level - 1))
+        }
+        (3..=8, false) => {
+            hc_compress_chain::<false, false>(window, full, dst, start, fill, 1 << (level - 1))
+        }
+        (9, true) => hc_compress_chain::<true, true>(window, full, dst, start, fill, 256),
+        (9, false) => hc_compress_chain::<true, false>(window, full, dst, start, fill, 256),
+        (_, true) if !favor_dec_speed => {
+            hc_optimal_dispatch::<false, true>(window, full, dst, start, fill, level)
+        }
+        _ if favor_dec_speed => {
+            hc_optimal_dispatch::<true, false>(window, full, dst, start, fill, level)
+        }
+        _ => hc_optimal_dispatch::<false, false>(window, full, dst, start, fill, level),
     }?;
     // The rest of the input is left to the next block. (Without `fill`, a
     // block which did not fit still counts as history: lz4frame then stores
@@ -5016,12 +5014,13 @@ fn compress_block_hc(
 }
 
 /// `LZ4HC_compress_hashChain()` (levels 3 to 9).
-fn hc_compress_chain<const ATTEMPTS: usize, const PATTERN_ANALYSIS: bool>(
+fn hc_compress_chain<const PATTERN_ANALYSIS: bool, const NO_EXT: bool>(
     window: &mut HcWindow<'_>,
     full: &[u8],
     dst: &mut [u8],
     start: usize,
     fill: bool,
+    attempts: usize,
 ) -> Option<(usize, usize)> {
     let mut anchor = start;
     let mut op = 0usize;
@@ -5036,7 +5035,8 @@ fn hc_compress_chain<const ATTEMPTS: usize, const PATTERN_ANALYSIS: bool>(
     let mut overflow: Option<(usize, usize)> = None;
 
     'main: while ip <= mflimit {
-        let mut m1 = find_hc_match::<PATTERN_ANALYSIS>(full, window, ip, match_limit, ATTEMPTS);
+        let mut m1 =
+            find_hc_match::<PATTERN_ANALYSIS, NO_EXT>(full, window, ip, match_limit, attempts);
         if m1.len < MINMATCH {
             ip += 1;
             continue;
@@ -5049,14 +5049,14 @@ fn hc_compress_chain<const ATTEMPTS: usize, const PATTERN_ANALYSIS: bool>(
             let mut m2;
             if ip + m1.len <= mflimit {
                 start2 = ip + m1.len - 2;
-                m2 = find_hc_wider_match::<PATTERN_ANALYSIS, false, false, 256>(
+                m2 = find_hc_wider_match::<PATTERN_ANALYSIS, false, false, 256, NO_EXT>(
                     full,
                     window,
                     start2,
                     ip,
                     match_limit,
                     m1.len,
-                    ATTEMPTS,
+                    attempts,
                 );
                 start2 = m2.start;
             } else {
@@ -5098,14 +5098,14 @@ fn hc_compress_chain<const ATTEMPTS: usize, const PATTERN_ANALYSIS: bool>(
                 let m3;
                 if start2 + m2.len <= mflimit {
                     start3 = start2 + m2.len - 3;
-                    m3 = find_hc_wider_match::<PATTERN_ANALYSIS, false, false, 256>(
+                    m3 = find_hc_wider_match::<PATTERN_ANALYSIS, false, false, 256, NO_EXT>(
                         full,
                         window,
                         start3,
                         start2,
                         match_limit,
                         m2.len,
-                        ATTEMPTS,
+                        attempts,
                     );
                     start3 = m3.start;
                 } else {
@@ -5274,6 +5274,28 @@ fn hc_add_match<const FAVOR_DEC_SPEED: bool>(
     last_pos
 }
 
+/// Keep the level-specific search budgets constant in the optimal parser.
+fn hc_optimal_dispatch<const FAVOR_DEC_SPEED: bool, const NO_EXT: bool>(
+    window: &mut HcWindow<'_>,
+    full: &[u8],
+    dst: &mut [u8],
+    start: usize,
+    fill: bool,
+    level: c_int,
+) -> Option<(usize, usize)> {
+    match level {
+        10 => hc_compress_optimal::<96, 1, 64, FAVOR_DEC_SPEED, NO_EXT>(
+            window, full, dst, start, fill,
+        ),
+        11 => hc_compress_optimal::<512, 2, 128, FAVOR_DEC_SPEED, NO_EXT>(
+            window, full, dst, start, fill,
+        ),
+        _ => hc_compress_optimal::<16_384, 64, { LZ4_OPT_NUM - 1 }, FAVOR_DEC_SPEED, NO_EXT>(
+            window, full, dst, start, fill,
+        ),
+    }
+}
+
 /// `LZ4HC_compress_optimal()` (levels 10 to 12): prices all positions of a
 /// window of up to `LZ4_OPT_NUM` bytes, then encodes the cheapest path.
 /// `ATTEMPTS_SEQ` is the search budget at positions which can only save a
@@ -5283,6 +5305,7 @@ fn hc_compress_optimal<
     const ATTEMPTS_SEQ: usize,
     const SUFFICIENT_LEN: usize,
     const FAVOR_DEC_SPEED: bool,
+    const NO_EXT: bool,
 >(
     window: &mut HcWindow<'_>,
     full: &[u8],
@@ -5314,7 +5337,7 @@ fn hc_compress_optimal<
 
     'main: while ip <= mflimit {
         let lit_len = hc_priced_litlen(ip - anchor);
-        let first = find_hc_longest_match::<FAVOR_DEC_SPEED, ATTEMPTS>(
+        let first = find_hc_longest_match::<FAVOR_DEC_SPEED, ATTEMPTS, NO_EXT>(
             full,
             window,
             ip,
@@ -5356,7 +5379,7 @@ fn hc_compress_optimal<
                     }
                     attempts = ATTEMPTS_SEQ;
                 }
-                let found = find_hc_longest_match::<FAVOR_DEC_SPEED, ATTEMPTS>(
+                let found = find_hc_longest_match::<FAVOR_DEC_SPEED, ATTEMPTS, NO_EXT>(
                     full,
                     window,
                     ip + cur,
@@ -6172,14 +6195,14 @@ fn append_hc_dictionary(dictionary: &mut Vec<u8>, src: &[u8]) {
 /// (lz4hc.c:1139): pins `iLowLimit == ip`, disables chain swapping, and
 /// enables pattern analysis only when the search budget exceeds 128 (levels
 /// 9+). Used by the plain HC hash-chain parser.
-fn find_hc_match<const PATTERN_ANALYSIS: bool>(
+fn find_hc_match<const PATTERN_ANALYSIS: bool, const NO_EXT: bool>(
     src: &[u8],
     window: &mut HcWindow<'_>,
     ip: usize,
     match_limit: usize,
     max_attempts: usize,
 ) -> HcMatch {
-    find_hc_wider_match::<PATTERN_ANALYSIS, false, false, 256>(
+    find_hc_wider_match::<PATTERN_ANALYSIS, false, false, 256, NO_EXT>(
         src,
         window,
         ip,
@@ -6193,14 +6216,14 @@ fn find_hc_match<const PATTERN_ANALYSIS: bool>(
 /// `LZ4HC_FindLongestMatch()` of the optimal parser: the longest forward match
 /// at `ip`, `len == 0` if there is none.
 #[inline(always)]
-fn find_hc_longest_match<const FAVOR_DEC_SPEED: bool, const SEARCHES: usize>(
+fn find_hc_longest_match<const FAVOR_DEC_SPEED: bool, const SEARCHES: usize, const NO_EXT: bool>(
     src: &[u8],
     window: &mut HcWindow<'_>,
     ip: usize,
     match_limit: usize,
     max_attempts: usize,
 ) -> HcMatch {
-    let mut found = find_hc_wider_match::<true, true, FAVOR_DEC_SPEED, SEARCHES>(
+    let mut found = find_hc_wider_match::<true, true, FAVOR_DEC_SPEED, SEARCHES, NO_EXT>(
         src,
         window,
         ip,
@@ -6221,15 +6244,15 @@ fn find_hc_longest_match<const FAVOR_DEC_SPEED: bool, const SEARCHES: usize>(
 /// Core HC match finder. Mirrors upstream `LZ4HC_InsertAndGetWiderMatch`
 /// (lz4hc.c:914+): walks the hash chain backwards from `ip` for up to
 /// `max_attempts` steps, optionally allowing matches that start before `ip`
-/// (i.e. `iLowLimit < ip`) so the parser can lengthen an earlier match. The
-/// `flags` bitmask selects pattern analysis, chain swap, and the
-/// `favorDecompressionSpeed` shortcut that skips matches with offset < 8.
+/// (i.e. `iLowLimit < ip`) so the parser can lengthen an earlier match.
+/// The const parameters specialize the loop for each search strategy.
 #[inline(always)]
 fn find_hc_wider_match<
     const PATTERN_ANALYSIS: bool,
     const CHAIN_SWAP: bool,
     const FAVOR_DEC_SPEED: bool,
     const SEARCHES: usize,
+    const NO_EXT: bool,
 >(
     src: &[u8],
     window: &mut HcWindow<'_>,
@@ -6266,26 +6289,21 @@ fn find_hc_wider_match<
     let mut match_chain_pos = 0usize;
     let src_ptr = src.as_ptr();
     let look_back = ip - low_limit;
-    let prefix_base = window.base;
+    let prefix_base = if NO_EXT { 0 } else { window.base };
     let chain = &window.tables.chain;
     let next_in_chain = |index: u32| u32::from(chain[index as usize & LZ4_DISTANCE_MAX]);
     // Indices are at least 64 KB and chain steps are smaller, so following the
     // chain can't wrap around.
-    while candidate_log >= lowest_log && attempts > 0 && best.len < max_len {
+    if best.len >= max_len {
+        return best;
+    }
+    while candidate_log >= lowest_log && attempts > 0 {
+        // Overlap the chain load with the candidate comparison. A chain
+        // swap that changes match_chain_pos always continues the loop.
+        let dist_next_match = next_in_chain(candidate_log + match_chain_pos as u32);
         attempts -= 1;
         let candidate = (candidate_log - offset) as usize;
         let mut match_len = 0usize;
-        // Combine the two `if !early_skip` blocks into a single guarded
-        // region. With `#[inline(always)]` and `favor_dec_speed=false` (the
-        // common HC10-12 case), the compiler will DCE the entire block
-        // wrapper. Mirrors upstream's structure where the early-exit filter
-        // and the 4-byte pattern compare share one guarded block.
-        //
-        // Bound checks `ref_end < src_len && cand_end < src_len` were
-        // removed earlier — both are guaranteed by the loop preconditions
-        // (`low_limit + best.len ≤ match_limit ≤ src_len - LAST_LITERALS`
-        // and `candidate >= look_back`).
-        //
         // A better chain, or a block which was cut by `fill`, can lead to the
         // last 3 bytes of the external dictionary. Upstream can't read 4 bytes
         // there.
@@ -6298,6 +6316,9 @@ fn find_hc_wider_match<
             if best.len >= 1 && candidate >= look_back && !(CHAIN_SWAP && candidate < prefix_base) {
                 let ref_end = low_limit + best.len;
                 let cand_end = candidate - look_back + best.len;
+                // Both two-byte reads fit. The loop keeps ref_end below
+                // match_limit, and the earlier candidate puts cand_end
+                // between best.len (at least one) and ref_end.
                 let a = read_u16_ptr(unsafe { src_ptr.add(ref_end - 1) });
                 let b = read_u16_ptr(unsafe { src_ptr.add(cand_end - 1) });
                 passes_filter = a == b;
@@ -6320,6 +6341,9 @@ fn find_hc_wider_match<
                         len,
                         off: ip - candidate,
                     };
+                    if len >= max_len {
+                        break;
+                    }
                 }
             }
         }
@@ -6346,7 +6370,6 @@ fn find_hc_wider_match<
             }
         }
 
-        let dist_next_match = next_in_chain(candidate_log + match_chain_pos as u32);
         if PATTERN_ANALYSIS
             && dist_next_match == 1
             && repeated_pattern
@@ -6404,13 +6427,16 @@ fn find_hc_wider_match<
                 }
                 candidate_log = offset + next_candidate as u32;
                 if !adjusted_to_segment_end && low_limit == ip {
-                    let max_len = cmp::min(current_segment_len, src_pattern_len);
-                    if max_len > best.len {
+                    let len = cmp::min(current_segment_len, src_pattern_len);
+                    if len > best.len {
                         best = HcMatch {
                             start: ip,
-                            len: max_len,
+                            len,
                             off: ip - next_candidate,
                         };
+                        if len >= max_len {
+                            break;
+                        }
                     }
                     candidate_log -= next_in_chain(candidate_log);
                 }
@@ -6419,6 +6445,10 @@ fn find_hc_wider_match<
         }
 
         candidate_log -= dist_next_match;
+    }
+
+    if NO_EXT {
+        return best;
     }
 
     // A separate dictionary uses only the attempts left after searching
@@ -13174,6 +13204,31 @@ mod tests {
         };
         assert_eq!(output_len as usize, input.len());
         assert_eq!(output, input);
+    }
+
+    #[test]
+    fn hc_reloading_dictionary_ignores_previous_chain_links() {
+        let data = patterned_hc_input(96 * 1024);
+        let mut reused = HcStreamCtx::boxed();
+        let encode = |ctx: &mut HcStreamCtx, level, split| {
+            let (dict, input) = data.split_at(split);
+            ctx.reset_fast(level);
+            ctx.load_dict(dict.as_ptr() as usize, dict);
+            ctx.prepare_continue(input.as_ptr() as usize, input.len());
+            let mut output = vec![0; input.len() + 1024];
+            let (size, consumed) = ctx
+                .compress_next(input, &mut output, level, false, None)
+                .unwrap();
+            assert_eq!(consumed, input.len());
+            output.truncate(size);
+            output
+        };
+        // Alternate the MID and chain tables, including short dictionaries
+        // which cannot contribute a full four-byte match.
+        for (level, split) in [(12, 65536), (2, 1024), (9, 3), (3, 0), (12, 417)] {
+            let expected = encode(&mut HcStreamCtx::boxed(), level, split);
+            assert!(encode(&mut reused, level, split) == expected);
+        }
     }
 
     #[test]
