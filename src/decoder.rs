@@ -48,6 +48,7 @@ pub struct Decoder<R> {
     drain_pending: bool,
     // The context must not be used again after `LZ4F_decompress` fails.
     failed: Option<LZ4FErrorCode>,
+    options: LZ4FDecompressOptions,
 }
 
 // No interior mutability, so Decoder is Sync as long as R is Sync.
@@ -68,7 +69,30 @@ impl<R: Read> Decoder<R> {
             next: 7,
             drain_pending: false,
             failed: None,
+            options: LZ4FDecompressOptions {
+                stable_dst: 0,
+                skipChecksums: LZ4F_verifyChecksums,
+                reserved: [0; 2],
+            },
         })
+    }
+
+    /// Disable checksum verification for the selected parts of this frame.
+    /// Once disabled, a checksum cannot be re-enabled within the frame.
+    pub fn skip_checksums(&mut self, block: bool, content: bool) {
+        self.options.skipChecksums = match (block, content) {
+            (false, false) => LZ4F_verifyChecksums,
+            (true, true) => LZ4F_skipAllChecksums,
+            (true, false) => LZ4F_skipBlockChecksums,
+            (false, true) => LZ4F_skipContentChecksum,
+        };
+    }
+
+    /// Request early output from the first block before reading the frame.
+    pub fn progressive(&mut self, enable: bool) {
+        unsafe {
+            LZ4F_setProgressiveDecoding(self.c.c, enable.into());
+        }
     }
 
     /// Immutable reader reference.
@@ -138,7 +162,7 @@ impl<R: Read> Read for Decoder<R> {
                         &mut dst_size,
                         self.buf[self.pos..].as_ptr(),
                         &mut src_size,
-                        ptr::null(),
+                        &self.options,
                     )
                 };
                 if LZ4F_isError(code) != 0 {

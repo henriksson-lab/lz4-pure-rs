@@ -42,6 +42,7 @@ pub struct EncoderBuilder {
     auto_flush: bool,
     favor_dec_speed: bool,
     content_size: u64,
+    frame_jobs: bool,
 }
 
 /// Streaming LZ4 frame encoder wrapping an inner [`Write`] sink.
@@ -77,6 +78,7 @@ impl EncoderBuilder {
             auto_flush: false,
             favor_dec_speed: false,
             content_size: 0,
+            frame_jobs: false,
         }
     }
 
@@ -141,6 +143,13 @@ impl EncoderBuilder {
         self
     }
 
+    /// Partition linked blocks into upstream CLI jobs. The caller runs
+    /// each job synchronously, with the previous 64 KiB as history.
+    pub fn frame_jobs(&mut self, enabled: bool) -> &mut Self {
+        self.frame_jobs = enabled;
+        self
+    }
+
     /// Consumes the builder, allocates an LZ4 frame compression context,
     /// writes the frame header into `w`, and returns the resulting
     /// streaming encoder.
@@ -159,8 +168,16 @@ impl EncoderBuilder {
             compression_level: self.level,
             auto_flush: if self.auto_flush { 1 } else { 0 },
             favor_dec_speed: if self.favor_dec_speed { 1 } else { 0 },
-            nb_workers: 0,
+            nb_workers: self.frame_jobs.into(),
             reserved: [0; 2],
+        };
+        let buffer_size = if self.frame_jobs {
+            unsafe { LZ4F_compressBound(block_size, &preferences) }
+        } else {
+            frame_block_output_capacity(
+                block_size,
+                matches!(self.block_checksum, BlockChecksum::BlockChecksumEnabled),
+            )
         };
         let mut encoder = Encoder {
             w,
@@ -170,14 +187,7 @@ impl EncoderBuilder {
             input: Vec::new(),
             pending: 0..0,
             deferred_error: None,
-            buffer: vec![
-                0;
-                frame_block_output_capacity(
-                    block_size,
-                    matches!(self.block_checksum, BlockChecksum::BlockChecksumEnabled),
-                )
-            ]
-            .into_boxed_slice(),
+            buffer: vec![0; buffer_size].into_boxed_slice(),
         };
         encoder.write_header(&preferences)?;
         Ok(encoder)
