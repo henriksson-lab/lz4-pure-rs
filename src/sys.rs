@@ -6290,7 +6290,17 @@ fn find_hc_wider_match<
     // No match can be longer, so the search can stop there.
     let max_len = match_limit - low_limit;
     let pattern = read_u32(&src[ip..]);
-    let repeated_pattern = is_repeated_pattern(pattern);
+    // Levels 9 and 10 require runs of at least 24 equal bytes. The
+    // optimal parser (level 10) revisits runs often enough to check
+    // eligibility once per search. Level 9 checks lazily at a unit link.
+    const MIN_RUN: usize = 24;
+    let repeated_pattern = if CHAIN_SWAP && SEARCHES <= 256 {
+        pattern == u32::from_ne_bytes([pattern as u8; MINMATCH])
+            && match_limit - ip >= MIN_RUN
+            && src[ip..].starts_with(&[pattern as u8; MIN_RUN])
+    } else {
+        is_repeated_pattern(pattern)
+    };
     let mut src_pattern_len = 0usize;
     let mut match_chain_pos = 0usize;
     let src_ptr = src.as_ptr();
@@ -6397,8 +6407,7 @@ fn find_hc_wider_match<
             // U32 wrap produces a value >= 3 in that case).
             let protect_dict_end = |pos: usize| pos >= prefix_base || pos + MINMATCH <= prefix_base;
             let lowest = (lowest_log - offset) as usize;
-            // Levels 9 and 10 only use pattern analysis on long runs.
-            if (SEARCHES > 256 || src_pattern_len >= 24)
+            if (CHAIN_SWAP || src_pattern_len >= MIN_RUN)
                 && protect_dict_end(match_candidate)
                 && match_candidate >= lowest
                 && match_candidate + MINMATCH <= src.len()
@@ -6485,10 +6494,7 @@ fn find_hc_wider_match<
     best
 }
 
-/// Returns `true` if `pattern` (a 4-byte sample) is a repetition of a 1- or
-/// 2-byte unit. Used by the HC parser to gate the pattern-analysis fast path,
-/// matching upstream's `LZ4HC_countPattern` precondition that the pattern is
-/// a length-1, length-2, or length-4 repeat (but not length-3).
+/// The HC run shortcut requires four copies of the same byte.
 #[inline(always)]
 fn is_repeated_pattern(pattern: u32) -> bool {
     (pattern & 0xffff) == (pattern >> 16) && (pattern & 0xff) == (pattern >> 24)
