@@ -87,9 +87,12 @@ output. Set
 `LZ4_PURE_PARITY_SWEEP=1` to additionally byte-compare default plus levels 1
 through 12 across the full corpus (Rust `-l N`, system `-N`). With
 `SYSTEM_LZ4=upstream/lz4-1.12.0/lz4`, all 117 comparisons matched v1.12.0.
-Parallel compression reduced median HC 12 time from 14.129 s to 0.892 s
-on the repeated-source sample. C took 0.633 s on the same host.
-See the [v1.12 measurements](docs/lz4-1.12-plan.md#parallel-compression).
+
+The corpus script uses each CLI's defaults, which can select different numbers
+of threads. For a like-for-like Linux comparison, build both release binaries
+and run `python3 tools/compare_hc_workers.py INPUT --workers 1 8`. This limits
+both CLIs to the same CPUs, sets the same worker count, and verifies every
+frame byte for byte. See the [HC 12 results](docs/lz4-1.12-plan.md#hc-12-with-equal-cpu-budgets).
 
 ### Historical speed vs original `lz4 1.9.4` (3-run median)
 
