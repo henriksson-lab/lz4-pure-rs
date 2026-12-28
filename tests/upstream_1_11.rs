@@ -1,4 +1,4 @@
-//! Results compared with the C library 1.11.1, and Rust versions of its tests
+//! Results compared with the C library 1.12.0, and Rust versions of its tests
 //! for what is new or different since 1.10.0.
 
 use lz4::liblz4::*;
@@ -66,7 +66,7 @@ fn preferences() -> LZ4FPreferences {
     }
 }
 
-/// Case, size and hash of the output of C 1.11.1.
+/// Case, size and hash of the output of C 1.12.0.
 #[rustfmt::skip]
 const C_RESULTS: &[(&str, usize, u32)] = &[
     ("fast 1", 92693, 0x90d5c520),
@@ -80,8 +80,8 @@ const C_RESULTS: &[(&str, usize, u32)] = &[
     ("hc 6", 74192, 0x3c5e91df),
     ("hc 7", 74006, 0x53aecf32),
     ("hc 8", 73911, 0x11480cea),
-    ("hc 9", 73856, 0x76cda13a),
-    ("hc 10", 73894, 0x3456e70d),
+    ("hc 9", 73859, 0x1e176025),
+    ("hc 10", 73977, 0x24a3df65),
     ("hc 11", 73858, 0xe999da0e),
     ("hc 12", 73834, 0x0db3e49e),
     ("dict 1", 48234, 0x2f24ba87),
@@ -92,8 +92,8 @@ const C_RESULTS: &[(&str, usize, u32)] = &[
     ("dict 6", 37645, 0x7864df93),
     ("dict 7", 37552, 0x323d561d),
     ("dict 8", 37511, 0x6991634f),
-    ("dict 9", 37479, 0x7757772d),
-    ("dict 10", 37498, 0x9f406e43),
+    ("dict 9", 37480, 0x7c9b8724),
+    ("dict 10", 37538, 0x90ddec4a),
     ("dict 11", 37479, 0x9670d50b),
     ("dict 12", 37469, 0x2ba67e42),
     ("dest 0 42490", 20000, 0x84f95ef7),
@@ -104,14 +104,14 @@ const C_RESULTS: &[(&str, usize, u32)] = &[
     ("dest 6 48976", 20000, 0xc249cad7),
     ("dest 7 49062", 19999, 0x87c05607),
     ("dest 8 49162", 20000, 0x3167f210),
-    ("dest 9 49175", 20000, 0xa5e20bcc),
-    ("dest 10 49175", 20000, 0x119dd6b0),
+    ("dest 9 49174", 20000, 0x0d4f5665),
+    ("dest 10 49072", 20000, 0xd14f81f8),
     ("dest 11 49182", 20000, 0x7abeb70c),
     ("dest 12 49182", 20000, 0x94af4a0e),
     ("frame 0", 92747, 0x7e466fb3),
     ("frame 3", 74895, 0xf0638e50),
     ("frame 6", 74245, 0x9f882c5a),
-    ("frame 9", 73906, 0x9c4ecb36),
+    ("frame 9", 73909, 0xe322dc96),
     ("frame 12", 73881, 0xe2f3ca96),
 ];
 
@@ -183,10 +183,10 @@ fn compressed_bytes_equal_c() {
 
 #[test]
 fn version_is_that_of_the_translated_library() {
-    assert_eq!(lz4::version(), 11101);
+    assert_eq!(lz4::version(), 11200);
     // SAFETY: a static string.
     let text = unsafe { std::ffi::CStr::from_ptr(LZ4_versionString()) };
-    assert_eq!(text.to_str(), Ok("1.11.1"));
+    assert_eq!(text.to_str(), Ok("1.12.0"));
 }
 
 /// Upstream documents three errors since 1.11.0.
@@ -475,6 +475,207 @@ fn hc_stream_with_partial_blocks_round_trips() {
             assert!(out == src, "level {level}");
             LZ4_freeStreamHC(encoder);
             LZ4_freeStreamDecode(decoder);
+        }
+    }
+}
+
+#[test]
+fn incomplete_sequences_resume_with_prefix_history() {
+    // One literal and a run of eight 'a's, then six final literals.
+    let block = [0x14, b'a', 1, 0, 0x60, 1, 2, 3, 4, 5, 6];
+    let mut dst = [0u8; 15];
+    for available in 0..=block.len() {
+        let mut used = available as i32;
+        let written = unsafe {
+            LZ4_decompress_incomplete(
+                block.as_ptr().cast(),
+                dst.as_mut_ptr().cast(),
+                &mut used,
+                15,
+                ptr::null(),
+                0,
+            )
+        };
+        assert_eq!(
+            (used, written),
+            if available < 10 { (0, 0) } else { (4, 9) }
+        );
+    }
+    let n = unsafe {
+        LZ4_decompress_safe(
+            block.as_ptr().add(4).cast(),
+            dst.as_mut_ptr().add(9).cast(),
+            7,
+            6,
+        )
+    };
+    assert_eq!(n, 6);
+    assert_eq!(&dst, b"aaaaaaaaa\x01\x02\x03\x04\x05\x06");
+    for token in 0u8..16 {
+        assert_eq!(
+            unsafe {
+                LZ4_decompress_safe((&token as *const u8).cast(), dst.as_mut_ptr().cast(), 1, 0)
+            },
+            0
+        );
+    }
+}
+
+#[test]
+fn progressive_output_and_read_only_frame_info() {
+    let src = data(60_000);
+    for checksum in [false, true] {
+        let frames = Frames::new();
+        let mut prefs = preferences();
+        prefs.frame_info.content_size = src.len() as u64;
+        if checksum {
+            prefs.frame_info.block_checksum_flag = BlockChecksum::BlockChecksumEnabled;
+        }
+        let mut frame = frames.begin(&prefs);
+        frames.update(&src, false, &mut frame);
+        frames.end(100_000, &mut frame);
+        unsafe { LZ4F_setProgressiveDecoding(frames.1, 1) };
+        let mut out = Vec::new();
+        let (used, hint) = frames.decode(&frame[..frame.len() / 2], src.len(), &mut out);
+        assert_eq!(out.is_empty(), checksum);
+        assert_eq!(&out, &src[..out.len()]);
+        let mut info = preferences().frame_info;
+        let mut zero = 0;
+        for _ in 0..2 {
+            assert_eq!(
+                unsafe { LZ4F_getFrameInfo(frames.1, &mut info, ptr::null(), &mut zero) },
+                hint
+            );
+        }
+        let remaining = src.len() - out.len();
+        assert_eq!(
+            frames.decode(&frame[used..], remaining, &mut out),
+            (frame.len() - used, 0)
+        );
+        assert_eq!(out, src);
+        info.content_size = 0;
+        assert_eq!(
+            unsafe { LZ4F_getFrameInfo(frames.1, &mut info, ptr::null(), &mut zero) },
+            0
+        );
+        assert_eq!(info.content_size, src.len() as u64);
+    }
+}
+
+#[test]
+fn selective_checksum_errors_require_reset() {
+    let src = data(4096);
+    let mut prefs = preferences();
+    prefs.frame_info.block_checksum_flag = BlockChecksum::BlockChecksumEnabled;
+    let frames = Frames::new();
+    let mut frame = frames.begin(&prefs);
+    frames.update(&src, false, &mut frame);
+    frames.end(10_000, &mut frame);
+    let mut dst = vec![0; src.len()];
+    for (from_end, error, skip) in [
+        (9, 7, LZ4F_skipBlockChecksums),
+        (1, 18, LZ4F_skipContentChecksum),
+    ] {
+        let at = frame.len() - from_end;
+        frame[at] ^= 1;
+        for choice in 0..=3 {
+            let options = LZ4FDecompressOptions {
+                stable_dst: 0,
+                skipChecksums: choice,
+                reserved: [0; 2],
+            };
+            let mut decode = || {
+                let (mut n, mut m) = (frame.len(), dst.len());
+                unsafe {
+                    LZ4F_decompress(
+                        frames.1,
+                        dst.as_mut_ptr(),
+                        &mut m,
+                        frame.as_ptr(),
+                        &mut n,
+                        &options,
+                    )
+                }
+            };
+            if choice == skip || choice == LZ4F_skipAllChecksums {
+                assert_eq!(decode(), 0);
+            } else {
+                assert_eq!(decode(), LZ4F_encodeError(error));
+                assert_eq!(
+                    LZ4F_getErrorCode(decode()),
+                    LZ4F_ERROR_decompressionState_needsReset
+                );
+                let mut n = frame.len();
+                assert_eq!(
+                    unsafe {
+                        LZ4F_getFrameInfo(frames.1, &mut prefs.frame_info, frame.as_ptr(), &mut n)
+                    },
+                    LZ4F_encodeError(24)
+                );
+                assert_eq!(n, 0);
+                unsafe { LZ4F_resetDecompressionContext(frames.1) };
+            }
+        }
+        frame[at] ^= 1;
+    }
+    assert_eq!(frames.decode_all(&frame, src.len()), src);
+    for code in 0..25 {
+        assert_eq!(LZ4F_getErrorCode(LZ4F_encodeError(code)), code);
+    }
+    assert_eq!(LZ4F_encodeError(25), LZ4F_encodeError(1));
+    assert_eq!(LZ4F_encodeError(u32::MAX), LZ4F_encodeError(1));
+}
+
+#[test]
+fn in_place_block_round_trip() {
+    let source = data(150_000);
+    let capacity = unsafe { LZ4_compressBound(source.len() as i32) };
+    let mut buffer = vec![0u8; LZ4_COMPRESS_INPLACE_BUFFER_SIZE(capacity as usize)];
+    for level in [0, 9, 10] {
+        let start = buffer.len() - source.len();
+        buffer[start..].copy_from_slice(&source);
+        let dst = buffer.as_mut_ptr().cast::<c_char>();
+        let src = unsafe { dst.add(start) };
+        let written = unsafe {
+            if level == 0 {
+                LZ4_compress_default(src, dst, source.len() as i32, capacity)
+            } else {
+                LZ4_compress_HC(src, dst, source.len() as i32, capacity, level)
+            }
+        };
+        assert!(written > 0 && written < source.len() as i32);
+        let start = LZ4_DECOMPRESS_INPLACE_BUFFER_SIZE(source.len()) - written as usize;
+        buffer.copy_within(..written as usize, start);
+        let out = buffer.as_mut_ptr().cast::<c_char>();
+        assert_eq!(
+            unsafe { LZ4_decompress_safe(out.add(start), out, written, source.len() as i32) },
+            source.len() as i32
+        );
+        assert_eq!(&buffer[..source.len()], source);
+    }
+}
+
+#[test]
+fn rejects_invalid_frame_descriptor_bits() {
+    let frames = Frames::new();
+    let mut dst = [0; 32];
+    for (field, expected) in [(0, 2), (1, 3), (2, 4), (3, 4)] {
+        let mut prefs = preferences();
+        let info = &mut prefs.frame_info;
+        let raw = match field {
+            0 => ptr::addr_of_mut!(info.block_size_id).cast::<u32>(),
+            1 => ptr::addr_of_mut!(info.block_mode).cast::<u32>(),
+            2 => ptr::addr_of_mut!(info.block_checksum_flag).cast::<u32>(),
+            _ => ptr::addr_of_mut!(info.content_checksum_flag).cast::<u32>(),
+        };
+        let prefs_ptr = ptr::addr_of!(prefs);
+        // Model a C caller with an out-of-range enum. No Rust enum value is read.
+        unsafe {
+            let old = raw.read();
+            raw.write(2);
+            let result = LZ4F_compressBegin(frames.0, dst.as_mut_ptr(), dst.len(), prefs_ptr);
+            raw.write(old);
+            assert_eq!(LZ4F_getErrorCode(result), expected);
         }
     }
 }
