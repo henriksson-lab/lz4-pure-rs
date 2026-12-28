@@ -310,7 +310,7 @@ v1.12.0	933838513a97409cf37ff50307400f8979b5db02	programs/lz4io.c	outside curren
 v1.12.0	7e1e1a20c55cf4b9dac9182b0aa94ba6a5b90a31	lib/lz4.c,lib/lz4hc.c	C implementation, declarations or existing Rust contract	-	lz4, lz4hc: output checks don't wrap around the 32-bit address space
 v1.12.0	295ee99d2b4c68aef2cdce84e089b2be39a95af6	programs/lz4cli.c,programs/lz4conf.h,programs/lz4io.c	CLI subset	9c096e8	cli: default blocks are linked, of 256 KB (-B5 -BD)
 v1.12.0	81f1b4d6704f9ad2dde7ac7a3da5ca94e193dc8e	lib/lz4.h,lib/lz4frame.h	block and HC behavior	529e2c1	version: v1.12.0
-v1.12.0	78e6fdcf6376829e9c83217ae8db38335a270aa3	lib/lz4.c	retain Rust implementation, C optimization deferred	-	lz4: LZ4_count() loop kept contiguous by gcc
+v1.12.0	78e6fdcf6376829e9c83217ae8db38335a270aa3	lib/lz4.c	retained Rust loop after testing C loop structure	-	lz4: LZ4_count() loop kept contiguous by gcc
 v1.12.0	15471fed1f5b1816441140fd3f6f3e978edbed95	programs/lz4io.c	outside current CLI subset	-	cli: only decompressed outputs are marked sparse
 v1.12.0	5cd25f7943c6b8a5711c6c6cc68df9114df3b346	lib/lz4.c	C implementation, declarations or existing Rust contract	-	lz4: 32-bit guard out of the functions holding the compressors
 v1.12.0	fc8dc8e8c04c06280d34b9e87c6506f799484c8a	lib/lz4.c	C implementation, declarations or existing Rust contract	-	lz4: destSize keeps its compressor unchanged too
@@ -334,23 +334,23 @@ v1.12.0	71912eb7bb035303140fdef10ab065e22415cd89	lib/lz4frame.c	frame errors and
 v1.12.0	2f98d239fb6283e1fa620e9ba44959b1ff90bbd5	lib/lz4frame.c,lib/lz4frame.h	frame errors and reset	529e2c1	lz4frame: add LZ4F_ERROR_decompressionState_needsReset error code
 v1.12.0	f14a38dfec4f83e7368affc17752a5487bdcda7e	lib/lz4.h	C implementation, declarations or existing Rust contract	-	doc: in-place decompression assumes valid compressed input
 v1.12.0	e32751535ae745b55667605b23bceb9fef172112	lib/lz4file.c	deferred lz4file	-	lib: harden lz4file.c against size/offset overflows and sticky write errors
-v1.12.0	8ea12870852f3e2fe365e7836e058c3b326512a6	lib/lz4hc.c	retain Rust implementation, C optimization deferred	-	lz4hc: speed up the hash chain search without a dictionary
+v1.12.0	8ea12870852f3e2fe365e7836e058c3b326512a6	lib/lz4hc.c	specialize hash chain without external dictionary	e8e47a4	lz4hc: speed up the hash chain search without a dictionary
 v1.12.0	09257773ce31490703067e17aea3babe2747924c	lib/lz4frame.c,lib/lz4frame.h,programs/lz4io.c	C implementation, declarations or existing Rust contract	-	lz4frame: document preferences contract and use internal LZ4F_blockSize()
 v1.12.0	d96e551de8d841c382c4c4a51b9ee4e5ed9c71d4	lib/lz4.h	C implementation, declarations or existing Rust contract	-	doc: clarify in-place decompression memory bounds on malformed input
 v1.12.0	e99574b0f5ad7ade71a6a6e8e6c7fe5cc1f2c6ea	programs/threadpool.c	deferred parallel workers	-	programs: harden threadpool.c partial-init cleanup, Win32 handles, and calloc calls
 v1.12.0	cee19bcce9a0dac8eabbdebbc6b035d69b3cfddb	lib/lz4frame.c	C implementation, declarations or existing Rust contract	-	lz4frame: assert non-NULL dictionary when dictSize > 0
 v1.12.0	8e3066e749bab9283bb4f8dc9f1001a653cfbcae	programs/lz4cli.c	CLI subset	9c096e8	cli: keep operands before late multiple-input modes
 v1.12.0	1f0e6710fffe4b90f60e44d492dc69936a753627	programs/lz4cli.c	CLI subset	9c096e8	cli: retain explicit stdin in multiple-input operations
-v1.12.0	d272d613243de9c8cbc2f6ebaefddb313c182479	lib/lz4hc.c	retain Rust implementation, C optimization deferred	-	lz4hc: preload next chain distance in LZ4HC_InsertAndGetWiderMatch()
+v1.12.0	d272d613243de9c8cbc2f6ebaefddb313c182479	lib/lz4hc.c	preload next chain distance	e8e47a4	lz4hc: preload next chain distance in LZ4HC_InsertAndGetWiderMatch()
 v1.12.0	bbbcc81210cff0076f178ff6ed137c5426d32a0f	programs/lz4io.c	CLI subset	9c096e8	cli: protect redirected stdin from same-file output
 v1.12.0	afebcee2c09c453951237f04f03475f53cf95de6	programs/lz4io.c	outside current CLI subset	-	cli: report list output write failures
 v1.12.0	b2d7d5c82921ed430d51f970d019dd2ac1b8b549	programs/lz4io.c	outside current CLI subset	-	cli: pass through inputs shorter than the magic number
 v1.12.0	8aa63c327e750d399c18fe0f7f3c9cf4930d092e	programs/bench.c	outside current CLI subset	-	bench: fail when writing benchmark output fails
 v1.12.0	dfff54ad3d35f3c9dd05326098bc0f9db0e97999	programs/lz4cli.c	outside current CLI subset	-	cli: avoid a misleading content-size warning for regular stdin
-v1.12.0	ea619fe3ad04fe120431cb1b8b53cdff292eb072	lib/lz4hc.c	retain Rust implementation, C optimization deferred	-	lz4hc: specialize optimal parser for noExtDict/ratio and hoist maxLength check
+v1.12.0	ea619fe3ad04fe120431cb1b8b53cdff292eb072	lib/lz4hc.c	specialize optimal search and hoist length bound	e8e47a4	lz4hc: specialize optimal parser for noExtDict/ratio and hoist maxLength check
 v1.12.0	c3d8c9c0c986e2609d9aa7b00364ba5c4bb96919	programs/bench.c	outside current CLI subset	-	bench: accept an empty dictionary file
 v1.12.0	2b28b78050dcd5bbd3cdfb0cd974cc3e0400f2e1	programs/lz4cli.c	outside current CLI subset	-	cli: recognize lz4c32 as a legacy command alias
-v1.12.0	ec3fe4ccc1c1679b1ff7d4ccf46395dea1fee8c5	lib/lz4hc.c	retain Rust implementation, C optimization deferred	-	lz4hc: preload hash4Table entry in LZ4MID_compress()
+v1.12.0	ec3fe4ccc1c1679b1ff7d4ccf46395dea1fee8c5	lib/lz4hc.c	tested and reverted, mixed level 2 results	-	lz4hc: preload hash4Table entry in LZ4MID_compress()
 v1.12.0	440518e767ccf025ac0fb00a7e50ae7207f31f07	lib/lz4file.h	deferred lz4file	-	doc: clarify file API ownership and buffered write errors
 v1.12.0	054098a0ad323a72f4a97c34cc34fa6ab1bf9298	programs/lz4cli.c	C documentation or license	-	doc: update default-output behavior in manpage and lz4 -H
 v1.12.0	cb916d702af4221f308127b2d85a49b7758aeb07	lib/lz4.h,lib/lz4hc.h	C implementation, declarations or existing Rust contract	-	doc: clarify LZ4_initStream* vs LZ4_resetStream* contract
@@ -383,7 +383,7 @@ v1.12.0	abe74c1309408689bc73283521af32c40f755596	lib/lz4.c	C implementation, dec
 v1.12.0	be335fe86737f80050784c7791b562f5fd5a7bd0	lib/lz4file.c	deferred lz4file	-	lz4file: avoid block-by-block input cap in LZ4F_read() for linked frames and pipes
 v1.12.0	7673978ad43fb39d9bf453f94c94ca5a34f80c52	programs/bench.c,programs/bench.h,programs/lorem.c,programs/lorem.h,programs/lz4cli.c,programs/lz4conf.h,programs/lz4io.c,programs/lz4io.h,programs/platform.h,programs/threadpool.c,programs/threadpool.h,programs/timefn.c,programs/timefn.h,programs/util.c,programs/util.h	C documentation or license	-	Avoid referencing outdated FSF address
 v1.12.0	fa8cf3432025a0ca3791457f21974ba9d5575857	lib/lz4frame.c	frame validation and buffering	529e2c1	lz4frame: use tmpBuff prefix mode for linked unstable updates <= 64 KB
-v1.12.0	7c44563ea18cddde2a7ed703b147da192c80071d	lib/lz4hc.c	retain Rust implementation, C optimization deferred	-	lz4hc: skip redundant chainTable init/copy and non-opt workspace allocation
+v1.12.0	7c44563ea18cddde2a7ed703b147da192c80071d	lib/lz4hc.c	partial, skip chain clearing on reuse	e8e47a4	lz4hc: skip redundant chainTable init/copy and non-opt workspace allocation
 v1.12.0	fbbf477f50f30f1889c5e7525278361d831e7d9a	lib/lz4.c	C implementation, declarations or existing Rust contract	-	lz4: isolate 32-bit dictionary bounds fallback
 v1.12.0	54a0b3cefd73deee3a85ec66d70e007bbeab2348	lib/lz4frame.c	frame and progressive decoding	529e2c1	lz4frame: lazily allocate dctx tmp buffers and bound direct decode by contentSize
 v1.12.0	4f844f694797fda23360170271fbbf39d3f1594c	lib/lz4frame.c	frame validation and buffering	529e2c1	lz4frame: lazily allocate cctx tmpBuff and remove compressFrame 5 MB hack

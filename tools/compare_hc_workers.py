@@ -35,6 +35,8 @@ def compare(args, directory):
                 ("rust", [args.rust, workers, "-l", level]),
                 ("upstream", [args.upstream, "-q", workers, "-" + level]),
             ]
+            if args.previous:
+                commands.append(("previous", [args.previous, workers, "-l", level]))
             if count == 1 and args.baseline:
                 # The pre-worker Rust CLI runs the same jobs on the caller.
                 commands.append(("baseline", [args.baseline, "-l", level]))
@@ -62,7 +64,9 @@ if __name__ == "__main__":
     parser.add_argument("input", type=Path)
     parser.add_argument("--rust", default="target/release/lz4")
     parser.add_argument("--upstream", default="upstream/lz4-1.12.0/lz4")
-    parser.add_argument("--baseline", help="synchronous Rust CLI from 65ded0c")
+    builds = parser.add_mutually_exclusive_group()
+    builds.add_argument("--previous", help="another Rust CLI supporting -T")
+    builds.add_argument("--baseline", help="synchronous Rust CLI from 65ded0c")
     parser.add_argument("--level", type=int, choices=range(2, 13), default=12)
     parser.add_argument("--workers", type=int, nargs="+", default=[1])
     with tempfile.TemporaryDirectory() as work:

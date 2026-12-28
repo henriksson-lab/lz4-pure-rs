@@ -92,7 +92,7 @@ The corpus script uses each CLI's defaults, which can select different numbers
 of threads. For a like-for-like Linux comparison, build both release binaries
 and run `python3 tools/compare_hc_workers.py INPUT --workers 1 8`. This limits
 both CLIs to the same CPUs, sets the same worker count, and verifies every
-frame byte for byte. See the [HC 12 results](docs/lz4-1.12-plan.md#hc-12-with-equal-cpu-budgets).
+frame byte for byte. See the [HC 9–12 results](docs/lz4-1.12-plan.md#hc-search-optimizations).
 
 ### Historical speed vs original `lz4 1.9.4` (3-run median)
 
