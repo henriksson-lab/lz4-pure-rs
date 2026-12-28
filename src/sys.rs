@@ -2979,12 +2979,13 @@ impl HcStreamCtx {
                     self.history_len.saturating_sub(3),
                 );
             }
-            // The last positions can't be inserted. Do not leave links of an
-            // earlier history there.
-            let first = self
-                .tables
-                .next_to_update
-                .max(end_index.saturating_sub(HC_CHAIN_SIZE as u32));
+            // The last 3 positions can't be found: their links lead nowhere.
+            // Neither do links of positions which were never inserted.
+            let first = if prefix_len >= MINMATCH {
+                end_index - 3
+            } else {
+                self.tables.next_to_update
+            };
             for index in first..end_index {
                 self.tables.chain[index as usize & LZ4_DISTANCE_MAX] = 0;
             }
@@ -4248,6 +4249,9 @@ fn compress_fast_extdict_loop(
             // extDict counter that resumes in the prefix (lz4.c:1164-1175).
             let match_len =
                 MINMATCH + count_match(full, ip + MINMATCH, ref_pos + MINMATCH, match_limit);
+            if !sequence_fits(op, ip - anchor, match_len, 240, dst.len()) {
+                return None;
+            }
             op = encode_sequence(full, dst, anchor, ip, match_len, ip - ref_pos, op)?;
             ip += match_len;
             anchor = ip;
@@ -4677,6 +4681,9 @@ fn hc_compress_mid(
                 distance,
             )?;
             break;
+        }
+        if !sequence_fits(op, ip - anchor, match_len, 0, dst.len()) {
+            return None;
         }
         op = encode_sequence(full, dst, anchor, ip, match_len, distance, op)?;
         ip += match_len;
@@ -6091,10 +6098,11 @@ fn find_hc_wider_match<
         // (`low_limit + best.len ≤ match_limit ≤ src_len - LAST_LITERALS`
         // and `candidate >= look_back`).
         //
-        // A better chain can lead to the last 3 bytes of the external
-        // dictionary, where upstream can't read 4 bytes.
+        // A better chain, or a block which was cut by `fill`, can lead to the
+        // last 3 bytes of the external dictionary. Upstream can't read 4 bytes
+        // there.
         let early_skip = (FAVOR_DEC_SPEED && ip - candidate < 8)
-            || (CHAIN_SWAP && candidate < prefix_base && candidate + MINMATCH > prefix_base);
+            || (candidate < prefix_base && candidate + MINMATCH > prefix_base);
         if !early_skip {
             let mut passes_filter = true;
             // The external dictionary is not filtered: a match of the same
@@ -6359,6 +6367,29 @@ fn count_match(src: &[u8], mut ip: usize, mut match_pos: usize, limit: usize) ->
         }
     }
     ip - start
+}
+
+/// Limited output: whether there is room for a sequence and for the literals
+/// which end each block. It does not change the result, but a failure must come
+/// at the same sequence as upstream, because lz4frame keeps the tables after a
+/// block which does not compress. `rounding` belongs to the match length field
+/// (the fast levels round it up).
+#[inline(always)]
+fn sequence_fits(
+    op: usize,
+    lit_len: usize,
+    match_len: usize,
+    rounding: usize,
+    capacity: usize,
+) -> bool {
+    let end = op + 1 + lit_len + 2 + 1 + LAST_LITERALS;
+    let lit_field = if lit_len >= 15 {
+        (lit_len - 15) / 255 + 1
+    } else {
+        0
+    };
+    end + lit_len / 255 <= capacity
+        && end + lit_field + (match_len - MINMATCH + rounding) / 255 <= capacity
 }
 
 /// Emit one (literals, offset, match-length) sequence into `dst`. Mirrors
