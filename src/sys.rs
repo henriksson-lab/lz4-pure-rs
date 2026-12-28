@@ -5039,13 +5039,13 @@ fn hc_compress_chain<const PATTERN_ANALYSIS: bool, const NO_EXT: bool>(
     let mut overflow: Option<(usize, usize)> = None;
 
     'main: while ip <= mflimit {
-        if NO_EXT && ip - anchor >= HC_LITERAL_SCAN_THRESHOLD {
-            ip = hc_skip_literals(full, window, ip, mflimit, attempts);
-        }
         let mut m1 =
             find_hc_match::<PATTERN_ANALYSIS, NO_EXT>(full, window, ip, match_limit, attempts);
         if m1.len < MINMATCH {
             ip += 1;
+            if NO_EXT && ip - anchor >= HC_LITERAL_SCAN_THRESHOLD {
+                ip = hc_skip_literals(full, window, ip, mflimit, attempts);
+            }
             continue;
         }
         let mut start0 = ip;
@@ -5308,7 +5308,7 @@ fn hc_optimal_dispatch<const FAVOR_DEC_SPEED: bool, const NO_EXT: bool>(
 }
 
 // Wait for a stretch of misses before paying for a separate scan.
-const HC_LITERAL_SCAN_THRESHOLD: usize = 32;
+const HC_LITERAL_SCAN_THRESHOLD: usize = 4;
 
 /// Scan a run of literals without pricing or extending matches. Until
 /// four bytes agree the optimal parser cannot switch chains. Stop for
@@ -5323,11 +5323,18 @@ fn hc_skip_literals(
     attempts: usize,
 ) -> usize {
     debug_assert!(window.low == 0 && window.base == 0 && window.attached.is_none());
+    if ip >= limit {
+        return ip;
+    }
     let offset = window.offset;
     let tables = &mut window.tables;
-    tables.insert_until(src, offset, ip);
-    // A previous wider search can already have inserted later positions.
-    if tables.next_to_update != offset + ip as u32 {
+    // The failed match at ip - 1 inserted everything before it.
+    // A wider search may already have populated later positions.
+    let index = offset + ip as u32;
+    if tables.next_to_update < index {
+        debug_assert_eq!(tables.next_to_update, index - 1);
+        tables.link(index - 1, hash4_hc(src, ip - 1));
+    } else if tables.next_to_update > index {
         return ip;
     }
     'positions: while ip < limit {
@@ -5399,9 +5406,6 @@ fn hc_compress_optimal<
     let mut overflow: Option<(usize, usize)> = None;
 
     'main: while ip <= mflimit {
-        if NO_EXT && ip - anchor >= HC_LITERAL_SCAN_THRESHOLD {
-            ip = hc_skip_literals(full, window, ip, mflimit, ATTEMPTS);
-        }
         let lit_len = hc_priced_litlen(ip - anchor);
         let first = find_hc_longest_match::<FAVOR_DEC_SPEED, ATTEMPTS, NO_EXT>(
             full,
@@ -5412,6 +5416,9 @@ fn hc_compress_optimal<
         );
         if first.len == 0 {
             ip += 1;
+            if NO_EXT && ip - anchor >= HC_LITERAL_SCAN_THRESHOLD {
+                ip = hc_skip_literals(full, window, ip, mflimit, ATTEMPTS);
+            }
             continue;
         }
 
@@ -13381,28 +13388,49 @@ mod tests {
         let mut src: Vec<u8> = (0..=254).collect();
         src.extend(0..64);
         let offset = HC_OFFSET + 37;
-        for (limit, expected) in [(200, 200), (300, 255)] {
-            let mut scanned = HcTables::new();
-            let mut window = HcWindow {
-                tables: &mut scanned,
-                offset,
-                low: 0,
-                base: 0,
-                attached: None,
-            };
-            assert_eq!(
-                hc_skip_literals(&src, &mut window, start, limit, 256),
-                expected
-            );
-            let mut ordinary = HcTables::new();
-            ordinary.insert_until(&src, offset, expected);
-            assert_eq!(scanned.next_to_update, ordinary.next_to_update);
-            assert_eq!(scanned.hash, ordinary.hash);
-            assert_eq!(scanned.chain, ordinary.chain);
+        // A miss can leave one position to link, or a previous wider
+        // search can already have inserted that position.
+        for inserted in [start - 1, start] {
+            for (limit, expected) in [(200, 200), (300, 255)] {
+                let mut scanned = HcTables::new();
+                scanned.insert_until(&src, offset, inserted);
+                let mut window = HcWindow {
+                    tables: &mut scanned,
+                    offset,
+                    low: 0,
+                    base: 0,
+                    attached: None,
+                };
+                assert_eq!(
+                    hc_skip_literals(&src, &mut window, start, limit, 256),
+                    expected
+                );
+                let mut ordinary = HcTables::new();
+                ordinary.insert_until(&src, offset, expected);
+                assert_eq!(scanned.next_to_update, ordinary.next_to_update);
+                assert_eq!(scanned.hash, ordinary.hash);
+                assert_eq!(scanned.chain, ordinary.chain);
+            }
         }
+        // At the last searchable position the ordinary parser takes over.
+        let mut tail = HcTables::new();
+        tail.insert_until(&src, offset, start - 1);
+        let mut window = HcWindow {
+            tables: &mut tail,
+            offset,
+            low: 0,
+            base: 0,
+            attached: None,
+        };
+        assert_eq!(
+            hc_skip_literals(&src, &mut window, start, start, 256),
+            start
+        );
+        assert_eq!(tail.next_to_update, offset + start as u32 - 1);
         // A byte run needs the full parser even without a prior occurrence.
         src[100..108].fill(0xff);
         let mut tables = HcTables::new();
+        tables.insert_until(&src, offset, start - 1);
         let mut window = HcWindow {
             tables: &mut tables,
             offset,
