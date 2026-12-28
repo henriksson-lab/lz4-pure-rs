@@ -145,6 +145,9 @@ const LZ4_VERSION_NUMBER: c_int = 11000;
 const MINMATCH: usize = 4;
 const LZ4_HASH_BITS: usize = 12;
 const LZ4_HASH_BITS_U16: usize = LZ4_HASH_BITS + 1;
+/// From this input size, clearing the hash table is faster than rejecting its
+/// stale entries (`LZ4_CLEAR_TABLE_THRESHOLD`).
+const LZ4_CLEAR_TABLE_THRESHOLD: usize = (4 << LZ4_HASH_BITS) / 16;
 const LZ4_64K_LIMIT: usize = 64 * 1024 + MFLIMIT - 1;
 const HASH_UNIT: usize = std::mem::size_of::<usize>();
 const LZ4HC_HASH_BITS: usize = 15;
@@ -389,11 +392,24 @@ struct FastStream {
     attached: Option<EncodeStreamCtx>,
 }
 
+/// What the hash table of a stream holds, see `EncodeStreamCtx::prepare_table`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+enum TableType {
+    #[default]
+    Cleared,
+    ByU32,
+    ByU16,
+}
+
 #[derive(Clone, Debug)]
 #[repr(C)]
 struct EncodeStreamCtx {
     hash_table: [u32; 1 << LZ4_HASH_BITS],
+    // Index of the next input byte. Non-zero after a reset without clearing:
+    // older table entries then fall below the history and are rejected.
     current_offset: u32,
+    table_type: TableType,
     dict_size: u32,
     // Address for contiguity and overlap checks only. All reads use history.
     dict_ptr: usize,
@@ -406,6 +422,7 @@ impl Default for EncodeStreamCtx {
         Self {
             hash_table: [0; 1 << LZ4_HASH_BITS],
             current_offset: 0,
+            table_type: TableType::Cleared,
             dict_size: 0,
             dict_ptr: 0,
             attached_dictionary: false,
@@ -415,9 +432,31 @@ impl Default for EncodeStreamCtx {
 }
 
 impl EncodeStreamCtx {
+    /// `LZ4_prepareTable(.., byU32)`: start a stream without history. Small
+    /// inputs keep the old table and move the index space instead, so that all
+    /// old entries are out of reach.
+    fn prepare_table(&mut self, input_size: usize) {
+        if self.table_type != TableType::Cleared
+            && (self.table_type != TableType::ByU32
+                || self.current_offset > 1 << 30
+                || input_size >= LZ4_CLEAR_TABLE_THRESHOLD)
+        {
+            self.hash_table.fill(0);
+            self.current_offset = 0;
+            self.table_type = TableType::Cleared;
+        }
+        if self.current_offset != 0 {
+            self.current_offset += LZ4_HISTORY_MAX as u32;
+        }
+        self.dict_size = 0;
+        self.dict_ptr = 0;
+        self.attached_dictionary = false;
+    }
+
     fn load_dict(&mut self, dict: &[u8], slow: bool) {
         self.hash_table.fill(0);
         self.current_offset = LZ4_HISTORY_MAX as u32;
+        self.table_type = TableType::ByU32;
         self.dict_size = 0;
         self.dict_ptr = 0;
         self.attached_dictionary = false;
@@ -2810,9 +2849,11 @@ pub unsafe extern "C" fn LZ4_compress_fast_continue(
         *dst = 0;
         return 1;
     }
-    if let Some(dict) = state.attached.take() {
-        // Upstream selects prefix mode before looking for an attachment.
-        if ctx.dict_ptr.wrapping_add(ctx.dict_size as usize) != src as usize {
+    // Upstream selects prefix mode before looking for an attachment.
+    let prefix = ctx.dict_size != 0
+        && ctx.dict_ptr.wrapping_add(ctx.dict_size as usize) == src as usize;
+    if !prefix {
+        if let Some(dict) = state.attached.take() {
             *ctx = dict;
             ctx.attached_dictionary = true;
         }
@@ -2858,12 +2899,7 @@ pub unsafe extern "C" fn LZ4_resetStream_fast(stream: *mut LZ4StreamEncode) {
     if !stream.is_null() {
         let state = &mut *stream.cast::<FastStream>();
         state.attached = None;
-        let ctx = &mut state.active;
-        ctx.dict_ptr = 0;
-        ctx.attached_dictionary = false;
-        ctx.hash_table.fill(0);
-        ctx.current_offset = 0;
-        ctx.dict_size = 0;
+        state.active.prepare_table(0);
     }
 }
 
@@ -2972,6 +3008,12 @@ pub unsafe extern "C" fn LZ4_attach_dictionary(
         return;
     }
     let working = &mut *workingStream.cast::<FastStream>();
+    if !dictionaryStream.is_null() && working.active.current_offset == 0 {
+        // Upstream needs a non-zero offset, to tell a table miss. It also
+        // changes which candidates an empty table offers.
+        working.active.current_offset = LZ4_HISTORY_MAX as u32;
+        working.active.table_type = TableType::ByU32;
+    }
     working.attached = dictionaryStream
         .cast::<FastStream>()
         .as_ref()
@@ -3005,13 +3047,14 @@ unsafe fn load_fast_dict(
     size: c_int,
     slow: bool,
 ) -> c_int {
-    if stream.is_null() || size < 0 || (size > 0 && dictionary.is_null()) {
+    if stream.is_null() || (size > 0 && dictionary.is_null()) {
         return 0;
     }
     let state = &mut *stream.cast::<FastStream>();
     state.attached = None;
     let ctx = &mut state.active;
-    let dict = if size == 0 {
+    // A negative size resets the stream, like an empty dictionary.
+    let dict = if size <= 0 {
         &[][..]
     } else {
         slice::from_raw_parts(dictionary.cast(), size as usize)
@@ -3054,12 +3097,13 @@ pub unsafe extern "C" fn LZ4_saveDict(
     safeBuffer: *mut c_char,
     maxDictSize: c_int,
 ) -> c_int {
-    if stream.is_null() || maxDictSize < 0 || (maxDictSize > 0 && safeBuffer.is_null()) {
+    if stream.is_null() || (maxDictSize > 0 && safeBuffer.is_null()) {
         return 0;
     }
     let ctx = &mut (*stream.cast::<FastStream>()).active;
     let len = ctx.dict_size as usize;
-    let keep = len.min(maxDictSize as usize);
+    // A negative size saves nothing and drops the history.
+    let keep = len.min(maxDictSize.max(0) as usize);
     ctx.history.copy_within(len - keep..len, 0);
     if keep != 0 {
         ptr::copy(ctx.history.as_ptr(), safeBuffer.cast(), keep);
@@ -3989,6 +4033,14 @@ fn compress_block_ext_state(
     // The first field is the hash table. Reset it before changing index widths.
     unsafe {
         ptr::write(state.cast::<FastStream>(), FastStream::default());
+        // Tell a later LZ4_resetStream_fast() what the table then holds.
+        let ctx = &mut (*state.cast::<FastStream>()).active;
+        ctx.current_offset = src.len() as u32;
+        ctx.table_type = if src.len() < LZ4_64K_LIMIT {
+            TableType::ByU16
+        } else {
+            TableType::ByU32
+        };
     }
     if src.len() < LZ4_64K_LIMIT {
         let table = unsafe { slice::from_raw_parts_mut(state as *mut u16, 1 << LZ4_HASH_BITS_U16) };
@@ -3997,6 +4049,29 @@ fn compress_block_ext_state(
         let table = unsafe { slice::from_raw_parts_mut(state as *mut u32, 1 << LZ4_HASH_BITS) };
         compress_block_with_table::<false, _>(src, dst, acceleration, table)
     }
+}
+
+/// Fill the table after a match which ends at `ip`, and return the candidate
+/// for `ip`: the position after the previous occurrence of `ip - 1` if it
+/// matches 8 bytes, else the table entry. The former breaks the chains of
+/// short matches which the table alone can produce on periodic data.
+#[inline(always)]
+fn next_position<const BY_U16: bool, T: FastHashTable + ?Sized>(
+    src: &[u8],
+    ip: usize,
+    table: &mut T,
+) -> usize {
+    let h_prev = hash_fast_const::<BY_U16>(src, ip - 1);
+    let h = hash_fast_const::<BY_U16>(src, ip);
+    // An empty slot reads as position 0, so it offers position 1.
+    let after_prev = table.get(h_prev) + 1;
+    table.set(h_prev, ip - 1);
+    let matches = after_prev < ip
+        && ip - after_prev <= LZ4_DISTANCE_MAX
+        && read_u64(&src[after_prev..]) == read_u64(&src[ip..]);
+    let candidate = if matches { after_prev } else { table.get(h) };
+    table.set(h, ip);
+    candidate
 }
 
 fn compress_block_with_table<const BY_U16: bool, T: FastHashTable + ?Sized>(
@@ -4070,10 +4145,7 @@ fn compress_block_with_table<const BY_U16: bool, T: FastHashTable + ?Sized>(
                 return emit_last_literals(src, dst, anchor, op);
             }
 
-            table.set(hash_fast_const::<BY_U16>(src, ip - 2), ip - 2);
-            let h = hash_fast_const::<BY_U16>(src, ip);
-            ref_pos = table.get(h);
-            table.set(h, ip);
+            ref_pos = next_position::<BY_U16, _>(src, ip, table);
             if ip > ref_pos
                 && ip - ref_pos <= LZ4_DISTANCE_MAX
                 && unsafe { read_u32_ptr(src_ptr.add(ref_pos)) == read_u32_ptr(src_ptr.add(ip)) }
@@ -4133,6 +4205,7 @@ fn compress_dest_size_inner<const BY_U16: bool>(
     };
     // u32 hash table entries — see compress_block above for rationale.
     let mut table = vec![0u32; 1 << hash_bits];
+    let table = &mut table[..];
     let mut ip = 0usize;
     let mut anchor = 0usize;
     let mut op = 0usize;
@@ -4254,10 +4327,7 @@ fn compress_dest_size_inner<const BY_U16: bool>(
                 break 'outer;
             }
 
-            table[hash_fast_const::<BY_U16>(src, ip - 2)] = (ip - 2) as u32;
-            let h = hash_fast_const::<BY_U16>(src, ip);
-            let next_ref = table[h] as usize;
-            table[h] = ip as u32;
+            let next_ref = next_position::<BY_U16, _>(src, ip, table);
             if ip > next_ref
                 && ip - next_ref <= LZ4_DISTANCE_MAX
                 && unsafe {
@@ -4356,6 +4426,10 @@ fn compress_fast_continue_block(
     if src.len() > LZ4_MAX_INPUT_SIZE as usize {
         return None;
     }
+    if ctx.dict_size == 0 && !ctx.attached_dictionary && src.len() >= LZ4_CLEAR_TABLE_THRESHOLD {
+        // New stream: clearing beats rejecting stale entries.
+        ctx.prepare_table(src.len());
+    }
     renorm_fast_stream(ctx, src.len());
     let current_offset = ctx.current_offset as usize;
     let start = src.as_ptr() as usize;
@@ -4365,8 +4439,9 @@ fn compress_fast_continue_block(
     let old_len = ctx.dict_size as usize;
     let mut dict_size = old_len;
     if !ctx.attached_dictionary {
-        if end > ctx.dict_ptr && end < dict_end {
-            dict_size = dict_end - end;
+        if end > ctx.dict_ptr && start < dict_end {
+            // Only the part of the dictionary beyond the input remains.
+            dict_size = dict_end.saturating_sub(end);
         }
         if !prefix && dict_size < 4 {
             dict_size = 0;
@@ -4407,6 +4482,7 @@ fn compress_fast_continue_block(
     // The parser has already inserted indices into this block, including
     // when the output was too small. Advance the index space with it.
     ctx.current_offset = (current_offset + src.len()) as u32;
+    ctx.table_type = TableType::ByU32;
     let keep = if prefix { full.len() } else { src.len() }.min(LZ4_HISTORY_MAX);
     ctx.history[..keep].copy_from_slice(&full[full.len() - keep..]);
     ctx.dict_ptr = end.wrapping_sub(keep);
@@ -4528,14 +4604,21 @@ fn compress_fast_extdict_loop(
                 return emit_last_literals_with_base(full, dst, base, anchor, op);
             }
 
-            // Fill table for ip-2 (lz4.c:1231)
-            table[hash_fast(full, ip - 2, false)] = ((ip - 2) + delta) as u32;
-
-            // Test next position (lz4.c:1240) — same extDict dispatch, no
-            // catch-up on this immediate-match path.
+            // Fill table and test next position, without catch-up. First, the
+            // position after the previous occurrence of `ip - 1`, if it matches
+            // 8 bytes (see `next_position`).
             let current = ip + delta;
+            let h_prev = hash_fast(full, ip - 1, false);
             let h = hash_fast(full, ip, false);
-            let match_index = table[h] as usize;
+            let after_prev = table[h_prev] as usize + 1;
+            table[h_prev] = (current - 1) as u32;
+            let matches = after_prev < current
+                && after_prev + LZ4_DISTANCE_MAX >= current
+                && (!dict_small || after_prev >= prefix_idx_limit)
+                // Upstream compares within one segment.
+                && (prefix || after_prev >= current_offset || after_prev + 8 <= current_offset)
+                && read_u64(&full[after_prev - delta..]) == read_u64(&full[ip..]);
+            let match_index = if matches { after_prev } else { table[h] as usize };
             if match_index < current_offset {
                 ref_pos = match_index.wrapping_sub(delta);
             } else {
