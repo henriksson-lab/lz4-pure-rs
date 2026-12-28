@@ -256,10 +256,10 @@ v1.12.0	1c64e8169409ce8acbb776dc52ed0dec4cf50dce	programs/lz4io.c	existing Rust 
 v1.12.0	387c3a4c6940eb4c9ccc77ebf117912886cdfad8	programs/lz4io.c	C documentation or license	-	cli: LZ4IO_decompressSrcFile() comment updated, unused assignment removed
 v1.12.0	b46d6695326892bebd852a13832d00ff579884a7	lib/xxhash.c	retain Rust XXH32, verified frame output	-	xxhash: no autovectorization of XXH32 with SSE2
 v1.12.0	9e49e05f26a9078efbdad7e29016dd4c2ea5aae4	programs/lz4io.c	outside current CLI subset	-	cli: sparse files : data written at once, only segments of zeros skipped
-v1.12.0	ee46a25d18c861a85f50550ecba4bc90655aa41f	programs/lz4io.c,programs/lz4io.h	deferred parallel workers	-	cli: automatic nb of threads leaves more cores to the rest of the system
+v1.12.0	ee46a25d18c861a85f50550ecba4bc90655aa41f	programs/lz4io.c,programs/lz4io.h	automatic compression worker count	fb9d9de	cli: automatic nb of threads leaves more cores to the rest of the system
 v1.12.0	164bb7b3eee3a9bc3ddb1368f0798d2d4f7cc6c4	programs/threadpool.c	deferred parallel workers	-	threadpool: Windows : a job can have a NULL argument
 v1.12.0	bbe8819b58811e1979f1a2f994e26d87e297a523	programs/lz4io.c	deferred parallel workers	-	cli: decompression verifies content checksums in a dedicated thread
-v1.12.0	5390ffb25092965ac91e881b495f2474cbf7758e	lib/lz4frame.c,lib/lz4frame.h	deferred parallel workers	-	lz4frame: multi-threaded compression hashes content in a dedicated thread
+v1.12.0	5390ffb25092965ac91e881b495f2474cbf7758e	lib/lz4frame.c,lib/lz4frame.h	content checksum stays on caller	61786bb	lz4frame: multi-threaded compression hashes content in a dedicated thread
 v1.12.0	2ac9dff5d58bf60240f6bd0a85ec8b5cac743da2	programs/lz4io.c	CLI subset	9c096e8	cli: --no-frame-crc skips checksums in every frame of multi-threaded decompression
 v1.12.0	2e65716ecc3fa4de0d56ac6eba119994d2f39a0d	lib/lz4.h	superseded by v1.12.0	-	version: v1.11.2
 v1.12.0	b500a23c15c7eb84f78d53ed30e8e5a4a66b38ad	lib/lz4frame.c,lib/lz4frame.h	frame and progressive decoding	529e2c1	lz4frame: LZ4F_setProgressiveDecoding() decodes the first block of a frame as it arrives
@@ -291,7 +291,7 @@ v1.12.0	9162dcbebc3baa4ba22738dae57085d9ec1046c2	lib/lz4hc.c	block and HC behavi
 v1.12.0	a595b8e75d32b8a22b7d193a7b8923fb38532298	lib/lz4hc.c	input and capacity handling, Rust API subset	529e2c1	lz4hc: last literals : compare the remaining room as a size
 v1.12.0	5a6e92db8ba05acf5f5b58c07a26875ec2214fc2	lib/lz4.c	input and capacity handling, Rust API subset	529e2c1	lz4: a capacity < 1 is rejected in every limited mode
 v1.12.0	20dce808cf1ba49833e2724980d7534468bfb04a	lib/lz4.c	block and HC behavior	529e2c1	lz4: LZ4_attach_dictionary() drops the stream history
-v1.12.0	a953124710593c8d5395b02422298050047cd829	programs/lz4io.c	existing Rust I/O or synchronous behavior	-	cli: single-job files compressed without worker threads, also with linked blocks
+v1.12.0	a953124710593c8d5395b02422298050047cd829	programs/lz4io.c	lazy compression workers	61786bb	cli: single-job files compressed without worker threads, also with linked blocks
 v1.12.0	00bf3522fdb94a9d0e69c1d4db7eed77343f7a60	lib/lz4frame.c,lib/lz4frame.h,programs/lz4io.c	512 KiB frame jobs	529e2c1,9c096e8	lz4frame: LZ4F_MT_JOBSIZE in the static section of lz4frame.h
 v1.12.0	82e396385352f483b112caf0a441f18931839888	lib/lz4frame.c	Rust-owned history and state layout	-	lz4frame: an output right after tmpOutBuffer doesn't continue its history
 v1.12.0	0d652db412ead3d9f6c14f1f6a3abe51280b2a5c	lib/lz4frame.c	Rust-owned history and state layout	-	lz4frame: clearer comment on prefix mode in LZ4F_updateDict()

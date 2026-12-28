@@ -37,9 +37,11 @@ The Rust streaming compressors own copies of their history. Callers providing
 state buffers must use this build's `LZ4_sizeofState()` or `LZ4_sizeofStateHC()`
 and 8-byte alignment. The sizes differ from the C structs in upstream headers.
 
-Frames with `nb_workers` set are cut into jobs as in the C library, with the same
-output, but they are compressed in the calling thread. Not translated: `lz4file`
-and the functions which take custom memory allocators.
+Use `EncoderBuilder::workers(n)` or set `nb_workers` to enable parallel frame
+compression. The library default is zero, which keeps compression on the caller.
+Positive counts use the same job boundaries and preserve output order. Workers
+start on demand and reuse their buffers. WebAssembly runs jobs on the caller.
+The `lz4file` and custom allocator APIs remain outside this port.
 
 ## CLI
 
@@ -52,7 +54,12 @@ cargo run --features cli --bin lz4 -- -d output.lz4 restored
 
 The CLI uses linked 256 KiB blocks by default and independent blocks for
 inputs shorter than 256 KiB. Linked jobs restart every 512 KiB with 64 KiB of
-history. Use `--no-frame-crc` to skip content checksums while retaining block
+history. The CLI chooses the worker count automatically. Set `-T4` or
+`--threads=4` to select four workers, or use `LZ4_NBWORKERS` to set the default.
+`-T0` selects automatic sizing. `-T1` retains job boundaries with one worker.
+`--single-thread` compresses continuously and can produce different bytes.
+
+Use `--no-frame-crc` to skip content checksums while retaining block
 checksums, or `--no-crc` to skip both. Test multiple inputs with `-t`.
 Symbolic link inputs require `-f`.
 
@@ -80,8 +87,9 @@ output. Set
 `LZ4_PURE_PARITY_SWEEP=1` to additionally byte-compare default plus levels 1
 through 12 across the full corpus (Rust `-l N`, system `-N`). With
 `SYSTEM_LZ4=upstream/lz4-1.12.0/lz4`, all 117 comparisons matched v1.12.0.
-The Rust CLI runs synchronously. Multithreaded C was substantially faster
-on the repeated-source HC benchmarks.
+Parallel compression reduced median HC 12 time from 14.129 s to 0.892 s
+on the repeated-source sample. C took 0.633 s on the same host.
+See the [v1.12 measurements](docs/lz4-1.12-plan.md#parallel-compression).
 
 ### Historical speed vs original `lz4 1.9.4` (3-run median)
 
