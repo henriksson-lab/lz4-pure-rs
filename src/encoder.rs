@@ -159,7 +159,8 @@ impl EncoderBuilder {
             compression_level: self.level,
             auto_flush: if self.auto_flush { 1 } else { 0 },
             favor_dec_speed: if self.favor_dec_speed { 1 } else { 0 },
-            reserved: [0; 3],
+            nb_workers: 0,
+            reserved: [0; 2],
         };
         let mut encoder = Encoder {
             w,
