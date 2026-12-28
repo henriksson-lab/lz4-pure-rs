@@ -4,7 +4,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-lib=upstream/lz4/lib
+reference=upstream/lz4
+if [[ -d upstream/lz4-1.11.1/lib ]]; then
+    reference=upstream/lz4-1.11.1
+fi
+lib="${LZ4_REFERENCE_DIR:-$reference}/lib"
 cc -O2 -fPIC -shared -I"$lib" "$lib"/{lz4,lz4hc,lz4frame,xxhash}.c -o "$work/reference.so"
 cargo rustc --release --lib --features c-abi --crate-type staticlib
 for suite in frame stream; do

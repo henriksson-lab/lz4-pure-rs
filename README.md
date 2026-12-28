@@ -2,9 +2,9 @@
 
 Pure Rust LZ4 library with the same public API as `lz4-rs`.
 
-Translated from upstream LZ4 v1.11.1. Compressed blocks and frames are equal to those of this
-version. Compared with v1.10.0, they differ for the fast mode, for HC levels 2 and 10 to 12, and
-in rare cases for streams at other levels. All versions can decode them.
+Translated from upstream LZ4 v1.11.1. Compressed blocks and frames match this
+version on the tested inputs. Compared with v1.10.0, they differ for the fast mode,
+for HC levels 2 and 10 to 12, and in rare cases for streams at other levels. All versions can decode them.
 
 * 2026-12-28: Translation of LZ4 v1.11.1 (before: commit `9da37b2eebf082bfab6e57c49be71cc41119a40d`, between v1.10.0 and v1.11.0)
 * 2026-08-01: Added CI
@@ -57,9 +57,12 @@ compression, dictionary compression, frame compression, and HC compression, plus
 negative frame tests for malformed headers, checksums, content-size mismatches,
 oversized block headers, linked blocks, and skippable frames.
 
-With the reference snapshot in `upstream/lz4`, run
+With the upstream v1.11.1 sources in `upstream/lz4-1.11.1`, run
 `tools/check_frame_compression.sh` on Linux to compare frame lengths, output
 hashes, bounds, errors, and streaming block bytes from the C and Rust implementations.
+Set `LZ4_REFERENCE_DIR` to select another checkout. The script falls back to
+`upstream/lz4` if the versioned directory is absent. Older versions can produce
+different bytes.
 
 `tools/lz4_perf_check.sh` compares the release CLI against the installed system
 `lz4` on generated random, zero-filled, source-like, JSON/log-like, FASTA-like,

@@ -1,0 +1,422 @@
+release	upstream	files	decision	rust_commit	subject
+v1.11.0	93e8b693f4c54434ac29c5714d01591e2aeafe98	lib/lz4.c	review decoder	0ec00e7	Quickly branch on stream's end
+v1.11.0	651a70a38119630b18fb23904d52a7271f19be42	lib/lz4.c	C-only build or platform	-	Introduce LZ4_wildCopy64 for aarch64
+v1.11.0	20e0be96d3f8ddf04a04cd9575a4c397fb4bc77b	lib/lz4.c	review decoder	0ec00e7	Use 2-byte loads on LZ4_memcpy_using_offset_base
+v1.11.0	519a482e2411907ddfda4002d6592fcd901b19dd	lib/lz4.c	review decoder	0ec00e7	Relax assert
+v1.11.0	b0296ad1bc9fe124980cb14ca0d1ae56153c4af1	lib/lz4.c	covered by decoder and version port	0ec00e7	Address offset==0
+v1.11.0	7771c606b130bc7a120f7fc6f1bda19b27c3e7b6	lib/lz4.c	review decoder	0ec00e7	Update assert message for clarity in lz4.c
+v1.11.0	d5e67621de99723c9fe5679af19f55f7b3a27f2b	lib/lz4.c	review decoder	0ec00e7	fix off-by-one OOB read in read_variable_length()
+v1.11.0	167c38c99a43d95eefd257a6d70f4c7cfb566343	lib/lz4.c	review decoder	0ec00e7	remove unreachable overflow check in read_variable_length()
+v1.11.0	279bb25a67792abdfbc571908f2e9a6436248e49	lib/lz4.c	review decoder	0ec00e7	fix read_variable_length() call sites limits
+v1.11.0	65df5960f82d3fde3ca1583ec96191d7a8a43a75	lib/lz4.c	review decoder	0ec00e7	rename `ip` to `ipPtr` in read_variable_length()
+v1.11.0	e64d5c5491b2739abf0a79103cb63c20d61865ba	lib/lz4.c	review decoder	0ec00e7	update read_variable_length() comment on initial_check
+v1.11.0	a1eaa9342aee317158ae9756cf5331d187ad43f2	lib/lz4.c	review decoder	0ec00e7	fix ip reaching iend in fast decode loop
+v1.11.0	fe1d3925da81eb76ef302666e7193dc2248f3531	lib/lz4.c	review decoder	0ec00e7	fix ip reaching iend in safe decode loop shortcut path
+v1.11.0	7332f258437f1d934e5884f1f2e43254584fdcef	lib/lz4.c	review decoder	0ec00e7	simplify read_variable_length() by removing initial_check parameter
+v1.11.0	587ed95577080eb5d991ae40730e8ed2bad539e2	lib/lz4.c	review decoder	0ec00e7	add comments explaining read_variable_length() ilimit bounds, fix match length limit
+v1.11.0	4cf98b0324e63cd38c5fec83dd77de28c0737b6d	programs/lz4io.c	review CLI subset	-	cli: keep source after decompression failure
+v1.11.0	1db76f6c70d621b005198678075f10f4129c2c1a	lib/lz4file.c	deferred (lz4file)	-	fix ineffective LZ4F_getBlockSize() error check in lz4file
+v1.11.0	688082d7bd8670394ba85fb9897799d7061f0ba5	lib/lz4frame.c	review HC or frame	67ad904	fix unvalidated blockSizeID in LZ4F_compressBegin_internal()
+v1.11.0	8f082771f2245c6dec5176735900576d1db4b66c	lib/lz4frame.c,lib/lz4frame.h	review HC or frame	67ad904	fix dst capacity accounting
+v1.11.0	b008b0858ac0f94c933f321efd23eb86626433f3	programs/lz4io.c	review CLI subset	-	cli: honor custom block sizes in multithreaded compression (fixes #1810)
+v1.11.0	d1a760a1558695b9edeebeb6c9e303538ca03a14	lib/lz4frame.c,lib/lz4frame.h	covered by HC and frame port	67ad904	lz4frame: rename error dstMaxSize_tooSmall into dstCapacity_tooSmall
+v1.11.0	9b387dc1358e47ae984124c0d0683dee5b8089a6	lib/lz4frame.c,lib/lz4frame.h	covered by HC and frame port	67ad904	lz4frame: allow compression into dst capacities < compressBound (fixes #1817)
+v1.11.0	7df09393e80222615f4e3e461378066e7c7d2b8e	lib/lz4frame.c	review HC or frame	67ad904	lz4frame: ctxTypeID_to_size() uses sizeof()
+v1.11.0	416740ab755ad4b1c00d4e03bb8b57d424d016e1	lib/lz4frame.c	review HC or frame	67ad904	lz4frame: ctxTypeID_to_size() => LZ4F_sizeofLZ4State()
+v1.11.0	680f37061028fd95a97915962dabb81a5860480a	lib/lz4frame.c	review HC or frame	67ad904	lz4frame: rename maxBufferSize into tmpBuffCapacity / tmpOutBufferCapacity
+v1.11.0	63250bbfdc00390078808ad1332824a3c16274ae	lib/lz4frame.c	review HC or frame	67ad904	lz4frame: fix LZ4F_dctx_size() after a frame with smaller blocks
+v1.11.0	bbd0b9aa726ac56d8cee4d31c0c913175561aab0	lib/lz4hc.c	covered by HC and frame port	67ad904	lz4hc: LZ4_resetStreamHC_fast() preserves favorDecSpeed after a failure
+v1.11.0	4b7fd5d5c8adec90545aeddb6d2683089589f7b6	lib/lz4frame.c	review HC or frame	67ad904	lz4frame: linked frames start from a cleared table
+v1.11.0	96ac8d0600b10b99377cb5636b4e3d2e825faf86	lib/lz4.c	covered by fast port	cbb2c4b	lz4: clear the table beyond LZ4_HASHTABLESIZE / 16 for one-shot fast reset
+v1.11.0	e13b541638732e14a3abf294b65413bf08120dcb	lib/lz4.c	covered by fast port	cbb2c4b	lz4: clear the table for a new stream starting with a large block
+v1.11.0	7899259a596b1f500da4c8ef97a65ccf2a6fdf47	lib/lz4hc.c,lib/lz4hc.h	covered by HC and frame port	67ad904	lz4hc: LZ4_loadDictHC() and CDict attachment preserve favorDecSpeed
+v1.11.0	6334ff821466aa4d3ecef3957f5193f87a7612bb	lib/lz4hc.c	review dictionary changes	dd0dccc	lz4hc: don't leave stale chains at the end of an external dictionary
+v1.11.0	f59a98d5bfb95a4b99a31b5387ceda35fa79dd4a	lib/lz4.c	review dictionary changes	dd0dccc	lz4: fix one-shot fast reset after LZ4_attach_dictionary() on a new state
+v1.11.0	16d695b1afdc965b5e9198ca4a5206c2ec6e8234	lib/lz4.c,lib/lz4.h	covered by decoder and version port	0ec00e7	lz4: LZ4_DECODER_RING_BUFFER_SIZE() margin covers the decoder's wide copies
+v1.11.0	10179cb18349671db930f3e8ba7ade7dee649386	lib/lz4.c	covered by fast port	cbb2c4b	lz4: LZ4_compress_fast_continue() handles input overwriting its whole dictionary
+v1.11.0	2f449bb3a09ae5677cf3ebd3d10e7bf5084c43cc	lib/lz4.h	review decoder	0ec00e7	lz4.h: ring buffer conditions of LZ4_decompress_safe_continue()
+v1.11.0	664c914a1215f98fc8fec2a9fe8f8bc8695b9bab	lib/lz4.h	superseded by v1.11.1	-	lz4.h: bump version to v1.10.1
+v1.11.0	749991031db7e6111535fc4d8589f96501fe4f3e	lib/lz4hc.c	review HC or frame	67ad904	lz4hc: restructure the optimal parser (no output change)
+v1.11.0	85a4ac8e365bd0c2444c1dad3fc22ed9e253f1ca	lib/lz4hc.c	review HC or frame	67ad904	lz4hc: optimal parser: remove literals update after a searched position
+v1.11.0	25ae65810f95eeca929b365fc1a3d06dc3e6998f	lib/lz4hc.c	review HC or frame	67ad904	lz4hc: share final literals and fillOutput last sequence between parsers
+v1.11.0	63b89affd09d0881944ec7dfb2a69c76f6327c9b	lib/lz4hc.c	review HC or frame	67ad904	lz4hc: re-indent LZ4HC_compress_optimal() (whitespace only)
+v1.11.0	2cba83a60abca4eb3da56e75a16278c85572e7f9	lib/lz4hc.c	review HC or frame	67ad904	lz4hc: optimal parser: return directly, handle overflow at its call site
+v1.11.0	7652c7243cc210573e7f18a77d02224428a427eb	lib/lz4hc.c	review HC or frame	67ad904	lz4hc: optimal parser: fullUpdate comes from the level table
+v1.11.0	395f317e6a5be815e6c09a7b6fc94ea08c653148	lib/lz4.c	review block	cbb2c4b	lz4: LZ4_loadDict() with a dictionary too small to be used keeps a consistent state
+v1.11.0	d3c23ca2e36cd7a41cb90a8a4e13a3fa637ed8e4	lib/lz4hc.c	review HC or frame	67ad904	lz4hc: optimal parser: remove fullUpdate
+v1.11.0	d8c8976078a2a4946731971a4dc3e32e0e44b945	lib/lz4frame.c	covered by decoder and version port	0ec00e7	lz4frame: fix decompression hints around block checksums
+v1.11.0	fdd2bc58ef73d1de35ddddfbaaacc0b71093c854	lib/lz4frame.c	review decoder	0ec00e7	lz4frame: accept NULL srcBuffer with srcSize==0 in LZ4F_decompress()
+v1.11.0	cf1e50c668a1af92709b8f173102e2eeb9be41a7	lib/lz4hc.c	review HC or frame	67ad904	lz4hc: fix LZ4_compressHC2_continue()
+v1.11.0	502b02b446302714ca2e4650874ba4cb59f8239f	lib/lz4hc.c	review HC or frame	67ad904	lz4hc: stop searching once a match reaches the maximum possible length
+v1.11.0	9f108f7e798b2d2bf05875f93077c4543f0bdccd	lib/lz4frame.c,lib/lz4frame.h	covered by decoder and version port	0ec00e7	lz4frame: new experimental API LZ4F_resumeFrame()
+v1.11.0	2655472fcfc659751b4aec4cd15f48235cd7d6cc	lib/lz4hc.c	review HC or frame	67ad904	lz4hc: LZ4HC_encodeSequence() restores op on failure
+v1.11.0	dfb6d8c6128acf5fccea7b26e3d3f1dfe52696d7	lib/lz4hc.c	review HC or frame	67ad904	lz4hc: hashChain: share the overlap correction between m1 and m2
+v1.11.0	c137d7b949ace90c942417c62ea1d3e2ac281ab3	lib/lz4file.c,lib/lz4file.h	deferred (lz4file)	-	lz4file: new functions LZ4F_seek() and LZ4F_tell()
+v1.11.0	0cc7159132ed5cab0eb0f1efcef95bc547cb76f9	lib/lz4hc.c	covered by HC and frame port	67ad904	lz4hc: favorDecSpeed : optimal parser prefers fewer sequences
+v1.11.0	37ea69c7bf75cdedd3cde5dce4a5d44a5f8868df	lib/lz4hc.c	review HC or frame	67ad904	lz4hc: InsertAndGetWiderMatch: extract LZ4HC_patternSegment()
+v1.11.0	618ed9ac37c2ca145a0424a14602aac6a1da3284	lib/lz4hc.c	review HC or frame	67ad904	lz4hc: InsertAndGetWiderMatch: extract LZ4HC_sparsestChain(), flatten the pattern jump
+v1.11.0	e016a0a5136b6e00489523b3097cfd3886a5dc2c	lib/lz4frame.c	covered by decoder and version port	0ec00e7	lz4frame: skipChecksums also skips block checksums of compressed blocks
+v1.11.0	5584cff72be747922bf911a35b229fdf3ce6369b	lib/lz4.c	review block	cbb2c4b	lz4: LZ4_compress_destSize_extState(): clamp acceleration, like other entry points
+v1.11.0	096e541cb16c0f4e1e66bafeb319c56de517342b	programs/lz4io.c	review CLI subset	-	lz4io: multi-file test mode decodes into /dev/null instead of stdout
+v1.11.0	bdfef4f07f70caca8e1a5d3957384202d69dcc5f	lib/lz4.c	review block	cbb2c4b	lz4: factor the byPtr / byU32 selection into LZ4_largeInputTableType()
+v1.11.0	6d891bccd3ea5a70fb0b6ea0196614cf9a0a1ed3	lib/lz4.c	review block	cbb2c4b	lz4: factor the dictSmall condition into LZ4_isDictSmall()
+v1.11.0	25adde3434a4864227f5e38c032c016a2fc897e4	lib/lz4file.c,lib/lz4file.h	deferred (lz4file)	-	lz4file: fix error paths of LZ4F_writeOpen() and LZ4F_writeClose()
+v1.11.0	d74b41e8effd6c94e04837d917642217271fc87e	lib/lz4file.c,lib/lz4file.h	deferred (lz4file)	-	lz4file: LZ4F_read() reports files ending within a frame
+v1.11.0	06f05a60c45bfb2ecc523bf7eb922bccc622a508	lib/lz4.c	review block	cbb2c4b	lz4: LZ4_compress_fast_extState() = LZ4_initStream() + LZ4_compress_fast_extState_fastReset()
+v1.11.0	0f9e06b7dcaaadcb5660e6d86cddef2f56f4fbcf	lib/lz4.c	review block	cbb2c4b	lz4: factor LZ4_compress_fast_extState_fastReset() variants into LZ4_compress_fastReset_generic()
+v1.11.0	8770c84d3f636142c9fd686958ad425c9aafcc51	lib/lz4.c	C-only build or platform	-	lz4: fix C90 compilation of LZ4_compress_destSize() with LZ4_HEAPMODE=1
+v1.11.0	28cdacfb85af337b1f052c3dc7ef770858316045	programs/lz4io.c	review CLI subset	-	read full frame header for dictID frames in --list
+v1.11.0	adbf1719e7f6ddd0c150f4a7efdb700eef11dad2	programs/threadpool.c	review CLI subset	-	avoid hang by using predicate-based wait in TPool_jobsCompleted
+v1.11.0	aa787570e681c695fc087b4a44cd2d5b38c2289a	programs/threadpool.c	review CLI subset	-	Windows CI: test lz4 -l on an empty file, NEWS for #1740
+v1.11.0	2c5a00d8115307c81639a26ba17da745a0ec97a3	lib/lz4.c	review block	cbb2c4b	lz4: LZ4_putPosition() registers a position in any table type
+v1.11.0	24a02299f98f395fdb238aa1d52a31aea50b992f	lib/lz4frame.c	C-only build or platform	-	lz4frame: don't redefine DEBUGLOG when already defined
+v1.11.0	f110dbabd60574ae5087d3beb433f24b715acbf2	lib/lz4.c	review decoder	0ec00e7	lz4: reject negative originalSize in LZ4_decompress_fast*()
+v1.11.0	f0f81c777a74b88a60edf6b3f60f6f0d83af0148	lib/lz4.c	review decoder	0ec00e7	lz4: factor the extDict match copy of LZ4_decompress_generic() into LZ4_copyExtDictMatch()
+v1.11.0	0c4e2005e68eb3f42fb1bc59698137e33a729517	lib/lz4frame.c	review HC or frame	67ad904	lz4frame: FORWARD_IF_ERROR evaluates its argument only once
+v1.11.0	163291f90525f7ab9d1e58c4c4648d6e1f8e34d6	lib/lz4.c	review decoder	0ec00e7	lz4: remove two LZ4_decompress_generic() checks that can never fail
+v1.11.0	b19a8f75366024759f0e849b5eb8bd0f9fb77169	lib/lz4.c	review decoder	0ec00e7	lz4: reject negative compressedSize in LZ4_decompress_safe_partial*()
+v1.11.0	eaf7baf1b620fa490e74282f8037010d8028ef7b	programs/util.h	review CLI subset	-	util: check UTIL_realloc result before computing *bufEnd in UTIL_prepareFileList
+v1.11.0	29aac801d53e70322452dc88f2399ab67bc99891	programs/lz4io.c	review CLI subset	-	lz4io: size multi-file output names for the suffix
+v1.11.0	b65a5cc90ac17e745aaeb9918b33dddbc2391871	programs/lz4io.c	review CLI subset	-	reject truncated frames in --list by validating full reads
+v1.11.0	b158fc1a2bd5edffcf733420f3e1a439fe651095	lib/lz4.c	review decoder	0ec00e7	lz4: LZ4_decompress_generic() fast loop hands over at a sequence start
+v1.11.0	72b82c1720b3add44089fac6198a033d75c82ece	lib/lz4.c	review decoder	0ec00e7	lz4: LZ4_decompress_safe_partial() clears the match segment of an invalid offset 0
+v1.11.0	2a997d35c9c1b3061afb67d05416bbc037a83157	lib/lz4.c	review decoder	0ec00e7	lz4: LZ4_decompress_generic() safe loop: check the end of block once, then copy
+v1.11.0	c6d0bf8f0e5ba7eebeb20ccb8139bbd00c26d1a6	lib/lz4.c	review decoder	0ec00e7	lz4: LZ4_decompress_generic() safe loop: remove the _copy_match label
+v1.11.0	2343fa3e8e17b1ecb06aeb6855911fdde4c6f0ef	lib/lz4.c	C-only build or platform	-	enable LZ4_FAST_DEC_LOOP on riscv64 when unaligned accesses are fast
+v1.11.0	970fd67bb1e06efb41dddf4a78e228c3135328d8	lib/lz4.c	review decoder	0ec00e7	lz4: LZ4_decompress_generic(): name literal and match lengths ll and ml
+v1.11.0	830fc63f80e056f6f96fd77b5c91bc9739d25267	lib/lz4.c	review decoder	0ec00e7	lz4: LZ4_decompress_generic(): simplify the last literals copy
+v1.11.0	3796322233ba5ea4398f58577b8ac21f7bcec960	programs/lz4cli.c	review CLI subset	-	cli: reject numeric arguments that overflow
+v1.11.0	e77252c9db97580cb90d5de4faa03dd0650546cc	lib/lz4frame.c	review HC or frame	67ad904	lz4frame: avoid signed overflow for very negative compression levels
+v1.11.0	38b3ed8a33c229593158dc027d8d14dde6cf6845	programs/lz4cli.c	review CLI subset	-	cli: -b --fast=# benchmarks a single level
+v1.11.0	97c68c2cd9c2205108614766365f7902635912fb	lib/lz4.c,lib/lz4.h,lib/lz4frame.c,programs/bench.c	review HC or frame	67ad904	cap acceleration at LZ4_ACCELERATION_MAX, now defined in lz4.h
+v1.11.0	ccfc64e7b94f30d25d3239b789d203ea61a1a74f	programs/lz4io.c	review CLI subset	-	legacy format: same level to acceleration mapping as the frame format
+v1.11.0	e829d4b3df7ba67804f1ecb8175f8fe65003cd93	lib/lz4.c,lib/lz4hc.c	review HC or frame	67ad904	lz4: reject negative dictSize in dictionary entry points
+v1.11.0	6b1d673e3c6a681d3c2db7e733210d6352acbfeb	lib/lz4.c	covered by fast port	cbb2c4b	Reject negative dictionary sizes in LZ4_saveDict
+v1.11.0	354572d2d17907fdb8c8bc8024379be2dbbbd5f8	lib/lz4.c	covered by fast port	cbb2c4b	LZ4_saveDict(): a negative dictSize saves nothing
+v1.11.0	b5be6dc6bf560e1659df9cd734ca1f6e8a6bc524	lib/lz4.c	review decoder	0ec00e7	lz4: LZ4_decompress_generic(): fast loop decodes the match length like the safe loop
+v1.11.0	c33d5dc701e6544c6c6182cb6742fa0b28fb25f0	lib/lz4.c	review decoder	0ec00e7	lz4: LZ4_decompress_generic(): LZ4_wildCopy64 on x86-64
+v1.11.0	70860f179065446e3e2cf1ae7862d2a465be8838	programs/lz4io.c	review CLI subset	-	cli: decode Firefox's mozlz4 files
+v1.11.0	2330c5ddc1d5f668b12dec756c04587387f701e2	lib/lz4.c	review decoder	0ec00e7	lz4: LZ4_decompress_generic(): safe loop copies matches with LZ4_memcpy_using_offset_base()
+v1.11.0	875d99dd829767f82b44013ba8ab79ce59769fbf	lib/lz4hc.c	review HC or frame	67ad904	lz4hc: LZ4HC_compress_hashChain(): simplify the m1/m2/m3 flow
+v1.11.0	f4f7a9882c3244bd0fd19d838a4dfc931875737c	lib/lz4.c,lib/lz4.h	covered by decoder and version port	0ec00e7	lz4: decoder still supports rings of the former LZ4_DECODER_RING_BUFFER_SIZE()
+v1.11.0	c2ecde85b9d8fb9fa84edec92c47dee5e398fb24	programs/bench.c	review CLI subset	-	bench: fix compressed buffer size with small blocks
+v1.11.0	9584f8433ad179bf45268d41c69836c71b0344c9	lib/lz4hc.c	covered by HC and frame port	67ad904	lz4hc: LZ4MID_compress(): fill hash tables at the actual match start
+v1.11.0	ac2eba0f1a87e69a37e59738f7da5b96926c2643	programs/lz4io.c	review CLI subset	-	cli: accept the Linux kernel's legacy end marker
+v1.11.0	fe6efeb514b14d96c86318b4a4cbd1aef4d8dd09	programs/lz4io.c	review CLI subset	-	cli: legacy decoder counts decoded bytes in its writer thread
+v1.11.0	bf2b48818265e40091abbb86df160f8c2f849cec	programs/bench.c	review CLI subset	-	bench: decode-only mode shares the whole result buffer
+v1.11.0	f676142fff8fa6101b1153721aecdfc5ed6f7404	lib/lz4hc.c	review HC or frame	67ad904	lz4hc: LZ4MID_compress(): factor match candidate evaluation
+v1.11.0	6f6e186b3abf30fb27ee1ffdee0f0776c9265d27	lib/lz4.h,lib/lz4file.h,lib/lz4frame.h,lib/lz4hc.h	C-only build or platform	-	headers: include dependencies outside of extern "C"
+v1.11.0	aca559287435ef46b61e5b24f0bce7d58d46ab37	lib/lz4frame.c	review decoder	0ec00e7	lz4frame: LZ4F_decompress(): factor block decoding and history move
+v1.11.0	af4b7386f230a6ac6e9704c82d26282fd337e007	lib/lz4.c	C-only build or platform	-	lz4: LZ4_WILDCOPY64 can be set from the build command
+v1.11.0	aecc7240400496e0d03c0342000f94102e497a19	lib/lz4.c	review block	cbb2c4b	lz4: set the compressor's end limits after the input size check
+v1.11.0	79d09aa0d98b8f69af3aa22d1447a42ed2b4ae3b	lib/lz4frame.c	review decoder	0ec00e7	lz4frame: LZ4F_decompress(): gather input with LZ4F_gatherInput()
+v1.11.0	8b8c415d796441c028dcd7be86ed93cc8495e566	lib/xxhash.c	C-only build or platform	-	xxhash: no -Wbad-function-cast warning
+v1.11.0	26f121584ad8dcdc541a91fcb002c3efc2d1fc4d	programs/lz4io.c	review CLI subset	-	lz4io: detect truncated skippable frames in regular files
+v1.11.0	cebeba6e3e7db08032e5195208664c81220a6c8d	programs/lz4cli.c	review CLI subset	-	cli: reject malformed --fast= and --threads arguments
+v1.11.0	f11eeb613cd91942b9c04f849b0e5086b9050f92	programs/lz4io.c	review CLI subset	-	cli: legacy format honors --rm and keeps file attributes
+v1.11.0	317389aaff4e0d8295a6982d0553f750689e57ab	programs/lz4io.c	review CLI subset	-	cli: share file name building of multiple-files modes
+v1.11.0	ab5f9173651e9f3f4e3a1138a077a2cffe5cf001	lib/lz4frame.c	review HC or frame	67ad904	lz4frame: share state initialization, LZ4F_makeBlock() takes the context
+v1.11.0	6739cc9d10772eece80b6dc4fe302c258f48e518	programs/lz4cli.c	review CLI subset	-	cli: main() : clearer check of the .lz4 extension for automatic output names
+v1.11.0	da7b7ebdda18fd703c03f63d0d6e3cf82efa3fec	lib/lz4.c	review dictionary changes	dd0dccc	copy the tables of an attached dictionary from 2 KB inputs
+v1.11.0	4b45bb5e32ea57e96f1165479ce569da6db71831	lib/lz4.c	covered by fast port	cbb2c4b	fast levels : first test the position following the previous occurrence of ip-1
+v1.11.0	02916432ee644983475bdbb54cced3514d1419f3	lib/lz4frame.c,lib/lz4frame.h	review (worker threads deferred)	-	lz4frame: experimental multi-threaded one-shot compression (checkpoint)
+v1.11.0	0852fddadc985dff1b67475e1fff3a9018a4283a	lib/lz4frame.c,lib/lz4frame.h,programs/lz4io.c	review (worker threads deferred)	-	lz4frame: streaming multi-threaded compression, persistent pool, CLI uses it (checkpoint)
+v1.11.0	ae0012969afa624c446601d6bd56cd13e36cc232	lib/lz4frame.c	review (worker threads deferred)	-	lz4frame: reduce multi-threading memory (checkpoint)
+v1.11.0	bb777cdb47c1a1c7f2b8688bc702302a241f1c04	lib/lz4frame.h,programs/lz4cli.c,programs/lz4io.c,programs/lz4io.h	review (worker threads deferred)	-	lz4 CLI: memory-mapped input for frame compression, --[no-]mmap ; document -T# semantics (checkpoint)
+v1.11.0	ebbdb4e8074cb05fa905ac983366b74e3409aa28	lib/lz4frame.c,lib/lz4frame.h	review (worker threads deferred)	-	MT hardening : allocation failure injection, lz4file test, fuzzers with nbWorkers, CI sanitizer steps (checkpoint)
+v1.11.0	c283199226c8cafbd1f331655d9d43b9773f0ae2	lib/lz4frame.c,lib/lz4frame.h,programs/lz4io.c	covered by HC and frame port	67ad904	lz4frame: LZ4F_stableSrc_t, MT jobs read input in place only with LZ4F_srcStableUntilFlush (checkpoint)
+v1.11.0	84507cb3d6dcc8755f1b2535bdc48db793ada0fe	lib/lz4frame.c,lib/lz4frame.h,programs/lz4cli.c,programs/lz4io.c,programs/lz4io.h	review (worker threads deferred)	-	MT: synchronous signals remain deliverable in workers ; CLI reports SIGBUS on memory-mapped input (checkpoint)
+v1.11.0	d9c9fe23a28638591a85fe901282868c86f87947	lib/lz4frame.c,lib/lz4frame.h	review HC or frame	67ad904	lz4frame: explicit reserved fields ; LZ4F_srcStableUntilFlush includes LZ4F_srcStable (checkpoint)
+v1.11.0	96be2ab78d004356f83910552d6dd5aa2ce49202	lib/lz4frame.c	review (worker threads deferred)	-	build: mingw _WIN32_WINNT, pthread probe in a private directory, install installs what was built (checkpoint)
+v1.11.0	b54cc29c78bb2bf4bd788cc2540de7ee8c3bad71	lib/lz4frame.c,programs/lz4cli.c,programs/lz4io.c,programs/lz4io.h	review (worker threads deferred)	-	MT robustness: source modified during compression detected, pool retried, queued jobs cancelled, longer mmap release lag (checkpoint)
+v1.11.0	6781c41631f383fdf406a27199c21421f674893a	programs/lz4cli.c,programs/lz4io.c,programs/lz4io.h	review CLI subset	-	lz4 CLI: memory-mapped source modified during compression is accepted when its content checksum still matches (checkpoint)
+v1.11.0	bfd8019c0279d70a7481b4969fb4b40b9623a007	lib/lz4frame.c,lib/lz4frame.h,programs/lz4cli.c,programs/lz4io.c,programs/lz4io.h	review (worker threads deferred)	-	memory: CLI memory budget (--memory, LZ4_MEMORY), no fixed nb of workers, single-threaded path without threads, no tmpBuff for MT frames, uncompressed segments as single-threaded (checkpoint)
+v1.11.0	826f9bd6c80c702c6fac0b0e2464cdb0b87e940f	lib/lz4frame.c,programs/lz4io.c	review (worker threads deferred)	-	cleanup: legacy helpers without frame leftovers, nbWorkers == 1 comments (checkpoint)
+v1.11.0	c6e5a8cf534a0473eada203a239db9293a965ccf	lib/lz4frame.c,programs/lz4io.c,programs/lz4io.h	review (worker threads deferred)	-	review round 9: destination too small invalidates MT frames (test), --rm keeps a renamed or replaced source, multithreaded CLI tests, MSan step (checkpoint)
+v1.11.0	d4a0782b478d144a778eeaf9e12d71295fe6b386	lib/lz4frame.c,lib/lz4frame.h	review HC or frame	67ad904	review round 10: failed LZ4F_compressBegin() invalidates on allocation only, deferred emission of completed jobs, VS2022 x64 CLI multithreaded (checkpoint)
+v1.11.0	88ed0b630e2557fe8ac953bfabb8002e5ff32fe8	lib/lz4frame.c,lib/lz4frame.h,programs/lz4cli.c,programs/lz4conf.h,programs/lz4io.c,programs/lz4io.h,programs/threadpool.c	covered by HC and frame port	67ad904	api: LZ4F_getMaxNbWorkers() reports multi-threading support ; CLI thread cap follows liblz4, lz4 -V reports multithreading (checkpoint)
+v1.11.0	a88e3a73116d3744a11e05777904d8cc995ab550	lib/lz4.c,lib/lz4frame.c,lib/lz4frame.h,programs/lz4io.c	review (worker threads deferred)	-	review round 11: allocations within workers documented, CLI nb of threads only grows across files, single-job files without workers, compressBound() with one job slot without multithreading (checkpoint)
+v1.11.0	fa086fd0d6acf8e5759dcb8749337e102fc45611	lib/lz4file.c,lib/lz4frame.c,lib/lz4frame.h,programs/lz4io.c	covered by HC and frame port	67ad904	lz4frame: LZ4F_flush() and LZ4F_compressEnd() fill dstBuffer or complete ; CLI releaseLag from LZ4F_compressBound(0) (checkpoint)
+v1.11.0	124e0d4da8a1eba3a6c0845a16d9db77dc470ef0	lib/lz4frame.c,lib/lz4frame.h,programs/lz4io.c	covered by HC and frame port	67ad904	lz4frame: exact bounds, the job is the unit with nbWorkers >= 1 ; uncompressed segments are jobs ; CLI output buffer independent of nb of threads (checkpoint)
+v1.11.0	35d74f85f70d67f888ccdb394f69ed74ba767653	lib/lz4hc.c	review HC or frame	67ad904	lz4hc: LZ4_saveDictHC() before any compression no longer corrupts the next block
+v1.11.0	c0a1b631e6d39647fb7617db122feb916930a7f3	lib/lz4frame.c,lib/lz4frame.h,programs/lz4cli.c,programs/lz4io.c,programs/lz4io.h	review HC or frame	67ad904	review round 12: LZ4F_uncompressedUpdate() supports linked blocks ; CLI threads capped by file jobs and memory budget, with warnings ; Windows and Makefile fixes (checkpoint)
+v1.11.0	648ebfaeb322cb2434cf58a4fc7e13a804990f74	lib/lz4frame.c,programs/lz4io.c	review HC or frame	67ad904	rebase on dev : lz4 frame compression follows dev's split of file processing ; worker states initialized by LZ4F_initLZ4State() (checkpoint)
+v1.11.0	b1b1feda6d9085a38c919d2448692cf6ef9a171b	lib/lz4frame.h	review HC or frame	67ad904	lz4frame.h: with linked blocks, multi-threaded output can differ from nbWorkers == 0 at any level
+v1.11.0	81ee260c4edd2047d80f55e10005f099340880b4	lib/lz4hc.c	covered by HC and frame port	67ad904	level 2 : check ip+1 after any short match
+v1.11.0	24e765a099ed615378423a411b36ab156bd08f9a	programs/lz4io.c	review CLI subset	-	cli: --rm skips -t and stdin
+v1.11.0	dc4983558d7e0e83e86394652e8e63974688a31e	lib/lz4hc.c	covered by HC and frame port	67ad904	lz4hc : copy the tables of an attached dictionary from 4 KB inputs
+v1.11.0	568d7d93c3675000a7513f95b2fa901200f47742	programs/lz4io.c	review CLI subset	-	lz4io: use unsigned counters for multithreaded decode buffer pool
+v1.11.0	3532daff7168b78237f7b7b00ac03399e51e389a	programs/lz4io.c	review CLI subset	-	lz4io: buffer pool index takes the counter type, without cast
+v1.11.0	d587f0845fd3e96af827d9f817c8a7690df18e25	programs/lz4io.c	review CLI subset	-	lz4io: --list: require complete frame header reads
+v1.11.0	82a4b27119b937080f73833abf8903bd397d5f65	programs/lz4io.c	review CLI subset	-	lz4io: --list : a truncated frame header is not recognized
+v1.11.0	e0924dcb529fcc3bf058e07fc0a2188f20ee0fab	lib/lz4frame.c,lib/lz4frame.h,programs/lz4io.c	review HC or frame	67ad904	lz4frame: multi-threaded jobs of 1 MB with linked blocks too
+v1.11.0	8f402355df6aee65a3513d821bbe27911cd43c01	lib/lz4hc.h	review HC or frame	67ad904	lz4hc.h : document the compression levels of LZ4_compress_HC()
+v1.11.0	ec8065b9a4bf52f91edf8280e42b10bfaec0887d	lib/lz4.h	review block	cbb2c4b	tests: organize tests/ into subdirectories
+v1.11.0	cda537128014824b7c43e67beef9f5039fa6458e	lib/lz4frame.c,lib/lz4frame.h	review (worker threads deferred)	-	lz4frame: the calling thread no longer compresses jobs when worker threads exist
+v1.11.0	fb37b4b599c9f7aac600b64bb6b812ea1ed490c3	programs/lz4io.c,programs/threadpool.c,programs/threadpool.h	review CLI subset	-	lz4io: errors met by jobs are reported once all jobs are done
+v1.11.0	9b5c6febd8268cf0f3ebfdd106d0a216824bf14e	programs/lz4io.c,programs/threadpool.c,programs/threadpool.h	review CLI subset	-	tests: errors met while jobs are running must not exit from a job
+v1.11.0	086ff5f2134ae7706099b34c8b3da6f9476c3f75	lib/lz4hc.c	covered by HC and frame port	67ad904	lz4hc: LZ4_compress_HC_continue_destSize() can resume after a partial consumption
+v1.11.0	08779f2c5da618c99982e6caa82c0805ea224acb	lib/lz4frame.c,lib/lz4frame.h	review (worker threads deferred)	-	lz4frame: error when no worker thread can be created
+v1.11.0	1ecbddd7d6a00c34b6e8abccffbca92248bb2d47	lib/lz4frame.c,lib/lz4frame.h	review (worker threads deferred)	-	lz4frame: multi-threading resources allocated on demand
+v1.11.0	b37b56f1814f26e632060395217c5e2e3323e81a	lib/lz4file.c	deferred (lz4file)	-	lz4file: skip zero-length fwrite calls in LZ4F_write
+v1.11.0	9b216eb03f9e7c728940ec4fe2b38f53625267ec	programs/bench.c,programs/bench.h,programs/lz4cli.c,programs/lz4io.c,programs/lz4io.h	review CLI subset	-	lz4 CLI: benchmark measures frames with the CLI options and -T# ; new option --single-thread
+v1.11.0	7a74fd3cb90c908e609b62e263f4414e86d68fc0	programs/lz4cli.c	review CLI subset	-	cli: ignore LZ4_CLEVEL and LZ4_NBWORKERS values with trailing garbage
+v1.11.0	ae2fbfe41952e8b6f4ca3819004327aa4ca2ae8f	lib/lz4hc.c	review HC or frame	67ad904	lz4hc: set the compressor's end limits after the input size check
+v1.11.0	5ab0421df1e0138c822341acee49ddad8dc1201a	lib/lz4hc.c	review HC or frame	67ad904	lz4hc: compute LZ4MID's drop limit from iend
+v1.11.0	1977272d01fc78179f363ada7c4f4b08d12be641	lib/lz4frame.c	review (worker threads deferred)	-	lz4frame: copied jobs are submitted before hashing their last piece
+v1.11.0	4e6e64ad8d4546af7749f498e4782d90c857c711	programs/lz4io.c	review CLI subset	-	lz4io: report decompression speed on success, not on failure
+v1.11.0	9d5175225b054ae3116a4e6dcb34218550aaa9ad	lib/lz4frame.c,lib/lz4frame.h	covered by HC and frame port	67ad904	lz4frame: raw dictionary used by each independent block
+v1.11.0	a6a09ffe0811bf9eca3426f66f49bd4aa5148d16	lib/lz4frame.c,lib/lz4hc.c,programs/bench.c,programs/lorem.c	review HC or frame	67ad904	fix portability warnings reported in #1465
+v1.11.0	fb17d68b76b12e99406cc36c63c798ba499a02d6	lib/lz4frame.c,lib/lz4frame.h	covered by HC and frame port	67ad904	lz4frame: raw dictionary digested for the frame's HC level
+v1.11.0	0621497b9907d122d888dc67ca97beb538be0d23	lib/lz4.c	review block	cbb2c4b	lz4: fast levels without dictionary compare the candidate before its distance
+v1.11.0	86829ed7de51ffaa7284c836a73faf17bf6890ed	programs/util.h	review CLI subset	-	cli: -r doesn't follow symbolic links to directories
+v1.11.0	62659684a5bdb711d6e126056cc88136fff3754d	lib/lz4.c	review dictionary changes	dd0dccc	lz4.c: extDict compression selects its match pointer without branch
+v1.11.0	0276cd6de8fe8f8889672a770ebcbb7008b82872	programs/lz4io.c	review CLI subset	-	cli: legacy format uses HC from level 2
+v1.11.0	3daf4c61d5899933d4b518b1a7b6116076889a19	lib/lz4.c	review dictionary changes	dd0dccc	lz4.c: extDict compression continues in prefix mode beyond reach of the dictionary
+v1.11.0	a7276261f2981470459a7b85a2146dac674601b4	lib/lz4frame.c	review HC or frame	67ad904	lz4frame: one place to start a stream, one place to invalidate a frame
+v1.11.0	c2ca6e3b20c2101b5537ada17add5c63fb109cd0	lib/lz4frame.c	review (worker threads deferred)	-	lz4frame: simpler job ring, LZ4F_st_update()
+v1.11.0	6c4560ee598baf8e65dc31e89b0e32a3669f1b1d	programs/bench.c	review CLI subset	-	bench: -d decodes all frames of a file
+v1.11.0	81d2515a7777d0315195a65fc7f568e090aaf3bc	lib/lz4frame.c	review (worker threads deferred)	-	lz4frame: a frame cut into jobs always has a pool
+v1.11.0	39f3ad4ad286c1309e42ff5202fcb0d8127cbc9b	lib/lz4hc.c	covered by HC and frame port	67ad904	lz4hc: attached dictionaries are copied from 2 KB at level 11, 1 KB at level 12
+v1.11.0	7be869dfe87a74914a0e287330538ca62459a489	programs/lz4io.c	review CLI subset	-	cli: keep new output files private until permissions are copied
+v1.11.0	462147e0f0b507e8c03e709f75ceb95efab1383e	programs/lz4io.c	review CLI subset	-	lz4io: srcFileName is unused on non-POSIX systems
+v1.11.0	5d7ff957b47b04b0527207df13602a00fb150079	lib/lz4frame.c	review (worker threads deferred)	-	lz4frame: LZ4F_cctx_size() includes the thread pool
+v1.11.0	2d3d6d457344a7be5cf9a1dee2174ce90beaa41a	lib/lz4file.c,lib/lz4frame.c	deferred (custom allocators)	-	lz4frame, lz4file : LZ4_USER_MEMORY_FUNCTIONS applies to them too
+v1.11.0	bd8782c339ffc781e66318d050b477c82ccf162e	lib/lz4frame.c	covered by HC and frame port	67ad904	lz4frame: autoFlush keeps 64 KB of history with small unstable updates
+v1.11.0	394c7d4f6837af9d3ce5c65b9d2b6947fc1ef2ee	lib/lz4frame.c	review HC or frame	67ad904	lz4frame: remove dead code from LZ4F_compressBound_internal() and LZ4F_decodeHeader()
+v1.11.0	dbfb6d912590a1e5b13977513fb45450dcb814fe	lib/lz4.c,lib/lz4frame.c,lib/lz4frame.h,lib/lz4hc.c,lib/lz4hc.h	review HC or frame	67ad904	lz4hc : extended states include the temporary buffer of levels >= 10
+v1.11.0	a4dcfe6203bd2113667ae3196a723a8587750d2c	programs/lz4io.c	review CLI subset	-	cli: refuse an output which is the input itself
+v1.11.0	f69110d1ad104bf1aa11ec85565d7b79453f7a02	lib/lz4file.c,lib/lz4file.h	deferred (lz4file)	-	lz4file: custom allocators, with LZ4F_readOpen_advanced() and LZ4F_writeOpen_advanced()
+v1.11.0	a7f4c73a54224c4449dce3ba582d58db1c63d307	lib/lz4file.c,lib/lz4file.h	deferred (lz4file)	-	lz4file: LZ4F_read() no longer reuses its decoder after an error
+v1.11.0	147c2b60f932fd67a1dfc124b507fbb3f2f1f543	lib/lz4file.c	deferred (lz4file)	-	ossfuzz: file_fuzzer reaches the resume points of LZ4F_seek()
+v1.11.0	706c4f52564c6e3f218e5b1759353b79ccf477e3	lib/lz4frame.c,lib/lz4frame.h	covered by HC and frame port	67ad904	lz4frame: uncompressed input as an option of LZ4F_compressUpdate()
+v1.11.0	0c961aa96d5e15385f518d9050cec73293758995	lib/lz4hc.c	review HC or frame	67ad904	lz4hc: LZ4_compressHC2_continue() no longer crashes after LZ4_slideInputBufferHC()
+v1.11.0	c618320d41a2adce687c5bbd78211a2b321041f6	lib/lz4file.c	deferred (lz4file)	-	lz4file: no cache of frame parameters, no handle reset after release
+v1.11.0	8e3d27245653f20e9e35f43e50d67f741642ab29	lib/lz4frame.c	review HC or frame	67ad904	lz4frame: no history save after the last block of a frame
+v1.11.0	077551a7e4b53ee5155226d25c1b68642c7dbcb1	lib/lz4hc.c,lib/lz4hc.h	review HC or frame	67ad904	lz4hc: no full reset after a failed compression
+v1.11.0	b67d3f515fba4bbe416476e649610dc292ed02f1	lib/lz4.c,lib/lz4.h	covered by decoder and version port	0ec00e7	lz4: LZ4_decompress_safe() returns distinct error codes
+v1.11.0	d6db686cdb20db6d77c20907503782720006d298	lib/lz4frame.c,lib/lz4frame.h	review HC or frame	67ad904	lz4frame: raw dictionary copied ahead of buffered input (linked blocks)
+v1.11.0	0504eb4b3387c018c1be41dea482fecf3fe48dc7	lib/lz4frame.c	review HC or frame	67ad904	lz4frame: avoid a zero offset on a null pending pointer
+v1.11.0	578b33d180bbab9bd8c91fd82cf666abf827c961	lib/lz4.h,lib/lz4hc.h	review HC or frame	67ad904	lz4, lz4hc: LZ4_resetStream() and LZ4_resetStreamHC() are deprecated
+v1.11.0	da9a41a425ab25016a1ea177d6dbc40e76e463ef	lib/lz4frame.h	review HC or frame	67ad904	lz4frame: LZ4F_uncompressedUpdate() deprecation warning also with MSVC
+v1.11.0	a29c916b9cbe4c851407ef2a561b5b39dafd56b0	lib/lz4.h,lib/lz4file.h,lib/lz4frame.h,lib/lz4hc.h	superseded by v1.11.1	-	version: v1.11.0
+v1.11.0	8329829b6b2c75961abaf4aec402fe840cbadd5f	lib/lz4.c,lib/lz4.h,lib/lz4hc.c,lib/lz4hc.h	review HC or frame	67ad904	lz4, lz4hc: remove functions deprecated since v1.7.x and v1.8.0 from the headers
+v1.11.0	f811fb6e6b2bf0efd30789e75b9cd236a9d6e259	lib/lz4frame.h	review HC or frame	67ad904	lz4frame: remove the unprefixed enums (LZ4F_ENABLE_OBSOLETE_ENUMS)
+v1.11.0	9f7a1620bd9a7f77befb321e78e74467da69ee15	lib/lz4.c	review block	cbb2c4b	lz4: small blocks compress the same from a used state
+v1.11.0	bdf2e75423d445a77dddbd4d721a05c839434d8a	programs/lz4cli.c	review CLI subset	-	cli: long commands with an argument are no longer matched by their prefix
+v1.11.0	4d90ee5dad308a2ce15f274e3db891c56d6bf4bc	lib/lz4frame.c,lib/lz4frame.h	review (worker threads deferred)	-	lz4frame: at flush points, the calling thread compresses the last job
+v1.11.0	d2f98fd61f6bba789df9ba170becec00f19bba80	lib/lz4frame.c,lib/lz4frame.h	review (worker threads deferred)	-	lz4frame: the calling thread compresses a flushed job only when no other job runs
+v1.11.0	e3c49d760b04d08b35b900022dd3ca650ff82b1f	programs/lz4io.c	review CLI subset	-	fix: keep the source when the output cannot be written
+v1.11.0	c0b249fe08b347e7f62c41613e01800376de0bba	programs/lz4io.c	review CLI subset	-	cli: --rm removes a decoded source once its output is closed
+v1.11.0	a6d9cbc1c011b633b01fe1cc28e2b8af15caedfc	programs/lz4io.c	review CLI subset	-	cli: one function ends the processing of every file
+v1.11.1	f14626e3a8f360436f918dcea7ff0cae4a13d8e0	lib/lz4hc.c,lib/lz4hc.h	already matched (reset calls initStreamHC)	-	lz4hc: LZ4_resetStreamHC() initializes a state containing garbage
+v1.11.1	0595b0dddb5ac5f4f72a96bf3313bfebf5a74557	lib/lz4.h,lib/lz4hc.h	review HC or frame	67ad904	lz4, lz4hc: deprecation messages state the exact replacement
+v1.11.1	a7b8792cf081dd1f951666cbd2a4e4301d679478	programs/lz4cli.c	review CLI subset	-	lz4: requested help goes to stdout
+v1.11.1	e55e1d4cb81e6831edd09afe7ea00b8e52f7de02	programs/lz4cli.c	review CLI subset	-	lz4: hint at -h when refusing to read from the console
+v1.11.1	64304023c1589b5b294d0636b9e59e8b514ca0ec	lib/lz4.c	C-only build or platform	-	lz4: enable LZ4_FAST_DEC_LOOP on ppc64
+v1.11.1	9688e0dd012698b81022c6e99a3c300c7eecca52	programs/util.h	review CLI subset	-	fix: preserve sub-second mtime when copying file attributes
+v1.11.1	9e51b26b4ef3c84cf42d4445bfa70ebada27b45d	programs/lz4io.c	review CLI subset	-	lz4io: --list: block sizes bounded as by the decoder
+v1.11.1	47e4023fb8a796956ade881470630a540cdbbf03	programs/lz4io.c	review CLI subset	-	lz4io: --list: an empty uncompressed block is not an EndMark
+v1.11.1	65af68b51dfe5a39c84f2746b4d6648b2d040cdf	lib/lz4.h	covered by decoder and version port	0ec00e7	version: v1.11.1
+v1.11.1	7da0a5439249fc1a553f86a9a2a3a5eab4d0de6f	lib/lz4file.h	deferred (lz4file)	-	lz4file.h: include lz4frame.h, not the deprecated lz4frame_static.h
+v1.11.1	c60cb98e43d7ce507a09d33da5f5e5b8aae9f136	lib/lz4file.c	deferred (lz4file)	-	lz4file: accept complete short skippable frames
+v1.11.1	b37f57edc9d8595e39033f0d25c208f229f3af80	lib/lz4file.c	deferred (lz4file)	-	lz4file: name the skippable header size
+v1.11.1	3fb17be28f969b60e2c3ce80121a5e6d3c6d8338	lib/lz4hc.c	C-only build or platform	-	lz4hc: compile with LZ4_STATIC_LINKING_ONLY_DISABLE_MEMORY_ALLOCATION
+v1.11.1	af4a45aba4e86712356042c91080e3b4d94541d8	programs/lz4io.c	review CLI subset	-	lz4io: --list: skippable frames of 4 GB or more
+v1.11.1	bd6f0aba25baa7bd26a4b5de133331a3c1be52f7	lib/lz4frame.h	review HC or frame	67ad904	lz4frame: restore the unprefixed enums (LZ4F_ENABLE_OBSOLETE_ENUMS)
+v1.11.1	146ab95f001aacf855d5a9599478efdcdaba3714	lib/lz4frame.h	review HC or frame	67ad904	lz4frame: the unprefixed types are deprecated too
+v1.11.1	3d2ddd3f434c308a890354b7ab458439fee0459c	programs/lz4cli.c	review CLI subset	-	lz4cli: make --stdout and --to-stdout behave like -c
+v1.11.1	c7a6493786a044f96edd43b0d61d2f54d7f7e725	programs/lz4io.c	review CLI subset	-	fix: use O_EXCL for output creation when overwrite is not authorized
+v1.11.1	10bfee123ae297868df0a241350ccd52ab108766	lib/lz4frame.c,lib/lz4frame.h	covered by decoder and version port	0ec00e7	lz4frame: report decompression progress on errors
+v1.11.1	f559c4d917285f5be15a8c5b751c54953793d26b	lib/lz4frame.c,lib/lz4frame.h	covered by decoder and version port	0ec00e7	lz4frame: keep nextSrcSizeHint, clarify decompression error doc
+v1.11.1	716849e6a79e8cf370c0e0638d3afc2675d6591f	programs/lz4io.c	review CLI subset	-	cli: legacy compression : no more threads than blocks of the file
+v1.11.1	bc65ee0811b6631586ac6f04c858ed6e1fae1ed7	programs/lz4cli.c	review CLI subset	-	cli: --list reads standard input again
+v1.11.1	a202aa3e8841f6e958b1aa1f93cda6a8ebd7bf99	programs/lz4io.c	review CLI subset	-	cli: --list accepts empty legacy frames
+v1.11.1	69c19ba7f69def5a82983087f135be64c87a22c3	programs/lz4io.c	review CLI subset	-	cli: --list fails cleanly on unreadable files
+v1.11.1	dafe70f2dd540cb372b3b54bff5bd48947ebf6f9	programs/lz4cli.c	review CLI subset	-	lz4cli: make --force and --no-force behave like -f
+v1.11.1	2c6148b2b32a58efdbcff4055b4c484e714b1710	programs/lz4io.c	review CLI subset	-	cli: decoding of a file doesn't depend on the end of the previous one
+v1.11.1	d9dec394266da5ad343a1f5968f7cdaa859ed13c	programs/lz4io.c,programs/util.h	review CLI subset	-	cli: skippable frames read from a pipe are skipped on Windows
+v1.12.0	841a62c3d046909b8da5e3245427a75ac5b0c9cd	programs/threadpool.c,programs/threadpool.h	pending	-	cli: threads of legacy compression started on demand
+v1.12.0	1fe360b6103d53d374e0abbcf6c7b2dff51ae944	lib/lz4frame.c	pending	-	lz4frame: reject a block exceeding the declared content size
+v1.12.0	8ef00a136f0931dcc74406e10b642a891a00281e	programs/lz4cli.c	pending	-	lz4cli: copy default compressed filename with memcpy
+v1.12.0	0e62f6b215c23c59dcf16790cafa975b724897b1	programs/lz4io.c	pending	-	lz4io: format --list sizes with snprintf
+v1.12.0	48ec72d712061a4710698fb2a7be59bd4697eb80	programs/lz4cli.c	pending	-	cli: avoid successful exit after 256 file failures
+v1.12.0	4e51256ad0b365eda09f8247cd573bcbeb60ef3f	programs/bench.c,programs/lorem.c,programs/lorem.h,programs/lz4cli.c,programs/lz4conf.h,programs/lz4io.c,programs/lz4io.h,programs/threadpool.c,programs/threadpool.h,programs/timefn.c,programs/timefn.h	pending	-	license: state GPL-2.0-or-later consistently
+v1.12.0	421e5d7a025369a663d33bd9c17938d66995eb4c	lib/lz4.c	pending	-	lz4: dictionary matches decoded with a wild copy
+v1.12.0	4657c61e46dc07f42e65ead397ff3ea2dcff8d3c	programs/lz4io.c	pending	-	legacy: report input read errors
+v1.12.0	25c66829265179fd89a9dc78ec4d2a8b47793826	programs/lz4io.c	pending	-	cli: decompression and --list report read errors before a frame
+v1.12.0	7caa8bc7ee725c580266752b7265394a6a72db04	programs/util.h	pending	-	cli: -r includes Windows files without the archive attribute
+v1.12.0	3577d3b0edb7662abf571b5cf5e8b8630f0fb89c	programs/lz4io.c	pending	-	cli: report dictionary read errors
+v1.12.0	0d6c00cb651413e021e5f81f91a85b39c512ae72	lib/lz4hc.h	pending	-	lz4hc: size extended states from sizeof(LZ4_streamHC_t)
+v1.12.0	e473df9d4601f473a20534afc9da6068f00106c3	programs/lz4io.c	pending	-	cli: --rm skips a non-regular source file (fifo, device, ...)
+v1.12.0	7c6488918d055ae3663c1651c5aabcf1ef855dca	programs/lz4io.c	pending	-	cli: --rm checks a regular file in LZ4IO_mustRemoveSrcFile()
+v1.12.0	3d5c810178901c2038990753699c4890eb41d8d7	lib/lz4.h	pending	-	lz4: in-place decompression : enlarge LZ4_DECOMPRESS_INPLACE_MARGIN()
+v1.12.0	211cf6bde24b53e081151ca9111369def84e562f	lib/lz4frame.h	pending	-	lz4frame: stableDst: decoded data remains where it was decoded
+v1.12.0	1c64e8169409ce8acbb776dc52ed0dec4cf50dce	programs/lz4io.c	pending	-	cli: decompression opens the source before creating the destination
+v1.12.0	387c3a4c6940eb4c9ccc77ebf117912886cdfad8	programs/lz4io.c	pending	-	cli: LZ4IO_decompressSrcFile() comment updated, unused assignment removed
+v1.12.0	b46d6695326892bebd852a13832d00ff579884a7	lib/xxhash.c	pending	-	xxhash: no autovectorization of XXH32 with SSE2
+v1.12.0	9e49e05f26a9078efbdad7e29016dd4c2ea5aae4	programs/lz4io.c	pending	-	cli: sparse files : data written at once, only segments of zeros skipped
+v1.12.0	ee46a25d18c861a85f50550ecba4bc90655aa41f	programs/lz4io.c,programs/lz4io.h	pending	-	cli: automatic nb of threads leaves more cores to the rest of the system
+v1.12.0	164bb7b3eee3a9bc3ddb1368f0798d2d4f7cc6c4	programs/threadpool.c	pending	-	threadpool: Windows : a job can have a NULL argument
+v1.12.0	bbe8819b58811e1979f1a2f994e26d87e297a523	programs/lz4io.c	pending	-	cli: decompression verifies content checksums in a dedicated thread
+v1.12.0	5390ffb25092965ac91e881b495f2474cbf7758e	lib/lz4frame.c,lib/lz4frame.h	pending	-	lz4frame: multi-threaded compression hashes content in a dedicated thread
+v1.12.0	2ac9dff5d58bf60240f6bd0a85ec8b5cac743da2	programs/lz4io.c	pending	-	cli: --no-frame-crc skips checksums in every frame of multi-threaded decompression
+v1.12.0	2e65716ecc3fa4de0d56ac6eba119994d2f39a0d	lib/lz4.h	pending	-	version: v1.11.2
+v1.12.0	b500a23c15c7eb84f78d53ed30e8e5a4a66b38ad	lib/lz4frame.c,lib/lz4frame.h	pending	-	lz4frame: LZ4F_setProgressiveDecoding() decodes the first block of a frame as it arrives
+v1.12.0	0d7b66d9875994f236a29070a90a874623246e7d	programs/lz4io.c	pending	-	cli: lz4 -d decodes the first block of a frame as it arrives
+v1.12.0	33ff1556b65c8525328e9b9179e52e72a8338bdb	lib/lz4frame.c,lib/lz4frame.h,programs/bench.c,programs/lz4io.c	pending	-	lz4frame: skipChecksums can skip only block checksums, or only the content checksum
+v1.12.0	c71c7ba6a1b3d843b7a41eb53731a72cb0072bc6	lib/lz4frame.c,lib/lz4frame.h	pending	-	lz4frame: LZ4F_getFrameInfo() without input provides the parameters of the frame that just ended
+v1.12.0	6d5ee52af85f2885abc4b2a9103fcb1886d8aea2	programs/lz4io.c	pending	-	cli: lz4 -d hashes decoded data once
+v1.12.0	7ef627e8c079af2ea7015b979b8e847a8e31baf9	programs/bench.c,programs/bench.h,programs/lz4cli.c,programs/lz4io.c,programs/lz4io.h	pending	-	cli: --no-frame-crc skips only frame checksums on decompression
+v1.12.0	8dfa04c0576e5a4689c8467aed70208d7a67cdf8	programs/lz4io.c	pending	-	cli: lz4 -d input reads aligned on pages
+v1.12.0	4f78fe8e100103214f2f1a8e51dd6e0ab648d5d5	lib/lz4.c,lib/lz4.h	pending	-	lz4: LZ4_decompress_incomplete() decodes the beginning of a block, before the rest is available
+v1.12.0	8c022bcfa4292487309ddd5b6748b79ebf151d4b	lib/lz4frame.c,lib/lz4frame.h	pending	-	lz4frame: progressive decoding in a single pass, with LZ4_decompress_incomplete()
+v1.12.0	6f4ce6b867f682e65cf9b6a51abe903ea9215bdf	lib/lz4.c	pending	-	lz4: rename local variable current to curIndex
+v1.12.0	f1d9b02e8bdadec448457364eb6cdd4b55e2a397	programs/lz4cli.c	pending	-	cli: -t tests every file argument, not only the first
+v1.12.0	ba908d471b000c5765eaf149c343a5b3b057b306	programs/lz4cli.c	pending	-	cli: lz4 -t keeps reporting each file, and its errors
+v1.12.0	c842bb68739803f3b1ad4a611aa8a54fbc8a2ec9	lib/lz4frame.c	pending	-	lz4frame: LZ4F_compressFrame() rejects an invalid blockSizeID for any srcSize
+v1.12.0	9c60510e6e97b436cfa6dc59e620d29e8d259382	lib/lz4.c,lib/lz4.h,lib/lz4file.c,lib/lz4frame.c,lib/lz4hc.c	pending	-	lz4: no default allocator with LZ4_STATIC_LINKING_ONLY_DISABLE_MEMORY_ALLOCATION
+v1.12.0	9f98686c2936aadc5dd2c688647703d51eafdab7	lib/lz4.c,lib/lz4.h,lib/lz4file.h,lib/lz4frame.c,lib/lz4frame.h,lib/lz4hc.c,lib/lz4hc.h	pending	-	lz4: warn when invoking a function which always fails without allocator
+v1.12.0	579285a2714c37ad8e4aa16d93f7288ce8568f70	lib/lz4.c,lib/lz4.h	pending	-	lz4: LZ4LIB_STATIC_API on 4 declarations which lacked it
+v1.12.0	31aea408f9bb1b748890b27804aecf81ab93b715	lib/lz4.h,lib/lz4frame.c	pending	-	lz4frame: supports LZ4_FREESTANDING
+v1.12.0	6b2bdb65a04dcb4ad2113c6abe7910a67b5aed5c	programs/lz4io.c	pending	-	cli: don't read the overwrite confirmation from stdin when stdin is the input
+v1.12.0	b640db1ed92091c49a83891219ffa6fd9ab500b1	lib/lz4.c	pending	-	lz4: LZ4_decompress_incomplete() specialized on the dictionary's position
+v1.12.0	17f959ddcd439b3dee8d966a036c4470a2c7821e	lib/lz4frame.c	pending	-	lz4frame: detached history : the block's rest decoded as with a prefix, beyond 64 KB
+v1.12.0	6ce67bd6b0704118302fde08c8f4baea59c92b43	programs/lz4io.c	pending	-	cli: first chunk read by pieces of one job when multi-threaded
+v1.12.0	e3ac14c3d66d5a6a90615709ccbd2bd75685ec7f	programs/lz4cli.c,programs/lz4io.c,programs/lz4io.h,programs/util.h	pending	-	cli: a source which is a symbolic link is refused when writing a file, unless -f
+v1.12.0	578c25bce84fbb6e3cdfcc75fc3401b844d97556	programs/lz4io.c	pending	-	cli: symbolic links : gzip is the reference
+v1.12.0	59dd8551e44b37e6d9a72caa19faf6709ef2f881	lib/lz4frame.c,lib/lz4frame.h,programs/lz4io.c	pending	-	lz4frame: multi-threaded jobs of 512 KB, CLI reads by pieces of one job
+v1.12.0	c06feb5723b76438b1e627c7d6950849b3494037	lib/lz4.c	pending	-	lz4: include MINMATCH in match-length checks
+v1.12.0	9162dcbebc3baa4ba22738dae57085d9ec1046c2	lib/lz4hc.c	pending	-	lz4hc: LZ4_saveDictHC() handles a prefix of 2 GB or more
+v1.12.0	a595b8e75d32b8a22b7d193a7b8923fb38532298	lib/lz4hc.c	pending	-	lz4hc: last literals : compare the remaining room as a size
+v1.12.0	5a6e92db8ba05acf5f5b58c07a26875ec2214fc2	lib/lz4.c	pending	-	lz4: a capacity < 1 is rejected in every limited mode
+v1.12.0	20dce808cf1ba49833e2724980d7534468bfb04a	lib/lz4.c	pending	-	lz4: LZ4_attach_dictionary() drops the stream history
+v1.12.0	a953124710593c8d5395b02422298050047cd829	programs/lz4io.c	pending	-	cli: single-job files compressed without worker threads, also with linked blocks
+v1.12.0	00bf3522fdb94a9d0e69c1d4db7eed77343f7a60	lib/lz4frame.c,lib/lz4frame.h,programs/lz4io.c	pending	-	lz4frame: LZ4F_MT_JOBSIZE in the static section of lz4frame.h
+v1.12.0	82e396385352f483b112caf0a441f18931839888	lib/lz4frame.c	pending	-	lz4frame: an output right after tmpOutBuffer doesn't continue its history
+v1.12.0	0d652db412ead3d9f6c14f1f6a3abe51280b2a5c	lib/lz4frame.c	pending	-	lz4frame: clearer comment on prefix mode in LZ4F_updateDict()
+v1.12.0	b4b02d39b2d224552ad00e1be782d813aa51f108	lib/lz4frame.c	pending	-	lz4frame: document the purpose of LZ4F_updateDict()
+v1.12.0	0a9e1e70e59ddc266fd938b16be2c9b11116605b	lib/lz4frame.c	pending	-	lz4frame: LZ4F_updateDict() asserts dctx != NULL
+v1.12.0	005faeed07103452799d513fd92d999aef324285	lib/lz4frame.c	pending	-	lz4frame: LZ4F_updateDict() : dstPtr renamed dst, documented
+v1.12.0	ac05890b6e54eea88c26689999426ac4e215e9fa	lib/lz4frame.c	pending	-	lz4frame: LZ4F_updateDict() : back to dstPtr, the current output position
+v1.12.0	fa5a9c5395dd61294f68e33a1b68f8c72983b7cd	lib/lz4frame.c	pending	-	lz4frame: prefix mode excludes only a history filling tmpOutBuffer
+v1.12.0	ca2af503051e878e657c77a5833e42c9c1079efe	lib/lz4hc.c,lib/lz4hc.h	pending	-	lz4hc: LZ4_attach_HC_dictionary() drops the stream history
+v1.12.0	8ec66ba62a961b1393055d6437ee9e62e2077ae2	programs/lz4io.c,programs/util.h	pending	-	cli: the output gets the source's attributes through its descriptor
+v1.12.0	a3fefb733cc3506be4087ac77e85e09bccae83ab	lib/lz4.c	pending	-	lz4: linked blocks compare candidates before checking their distance
+v1.12.0	c8ccaa66b3936dbee491b63dd90527d33532176d	programs/lz4cli.c,programs/lz4io.c,programs/lz4io.h,programs/util.h	pending	-	cli: -r processes the files it found through their directory descriptor
+v1.12.0	ac13e67daa3e6a1746908021f70c80341820e626	programs/util.h	pending	-	cli: -r doesn't follow Windows junctions
+v1.12.0	728b68f45180ae65433cb9f0034c3eed733bbac8	programs/bench.c,programs/lz4cli.c	pending	-	cli: benchmark states what it measures
+v1.12.0	933838513a97409cf37ff50307400f8979b5db02	programs/lz4io.c	pending	-	cli: memory-mapped input released by pieces of 4 MB
+v1.12.0	7e1e1a20c55cf4b9dac9182b0aa94ba6a5b90a31	lib/lz4.c,lib/lz4hc.c	pending	-	lz4, lz4hc: output checks don't wrap around the 32-bit address space
+v1.12.0	295ee99d2b4c68aef2cdce84e089b2be39a95af6	programs/lz4cli.c,programs/lz4conf.h,programs/lz4io.c	pending	-	cli: default blocks are linked, of 256 KB (-B5 -BD)
+v1.12.0	81f1b4d6704f9ad2dde7ac7a3da5ca94e193dc8e	lib/lz4.h,lib/lz4frame.h	pending	-	version: v1.12.0
+v1.12.0	78e6fdcf6376829e9c83217ae8db38335a270aa3	lib/lz4.c	pending	-	lz4: LZ4_count() loop kept contiguous by gcc
+v1.12.0	15471fed1f5b1816441140fd3f6f3e978edbed95	programs/lz4io.c	pending	-	cli: only decompressed outputs are marked sparse
+v1.12.0	5cd25f7943c6b8a5711c6c6cc68df9114df3b346	lib/lz4.c	pending	-	lz4: 32-bit guard out of the functions holding the compressors
+v1.12.0	fc8dc8e8c04c06280d34b9e87c6506f799484c8a	lib/lz4.c	pending	-	lz4: destSize keeps its compressor unchanged too
+v1.12.0	3211a2a37e0f9491d4c2360b760a33cb4c2d402e	lib/lz4.h	pending	-	lz4.h: when 32-bit compression fails near the end of the address space
+v1.12.0	07edd26fc22f74d9ebc51eb48749c55981657d00	lib/lz4.c	pending	-	lz4: separate functions don't keep discarded public callers' bodies
+v1.12.0	f3ccc1681a35096412adf995056d699d2aa13793	lib/lz4file.c,lib/lz4frame.c,lib/lz4frame.h	pending	-	lz4frame: reject a custom allocator defining only some of its functions
+v1.12.0	d3b5e7a32ae1f3ae66a7e3eaf27b044340f32170	lib/lz4hc.h	pending	-	lz4hc: LZ4_resetStreamHC_fast() declared once, in the stable section
+v1.12.0	e5b2e895af6f8b74fa550e5a51b809c21e8ba08d	lib/lz4frame.h	pending	-	lz4frame: LZ4F_getBlockSize() promoted to stable
+v1.12.0	84e059af9e397e59924f3b59064162965e929298	lib/lz4.c,lib/lz4.h	pending	-	lz4: near the end of a 32-bit address space, an exact compressor instead of failing
+v1.12.0	0b0f99613043ad12cd990c326b8b8128e2ec88bf	programs/lz4cli.c,programs/util.h	pending	-	cli: -r : empty directories are nothing to do, a directory that can't be listed is an error
+v1.12.0	094c0dc120e215758cf4f518e2a292a612e11ae3	programs/lz4io.c	pending	-	cli: multi-threaded decompression writes the output decoded before an error
+v1.12.0	54fa53770811c9518e6de9aeda82f3e883b12a95	programs/lz4io.c	pending	-	doc: a legacy frame following a frame is not supported
+v1.12.0	e04b4e2a86fa54aea5f7ac7c24d221be2a2b57ea	lib/lz4hc.c	pending	-	lz4hc: pattern analysis compiled out of levels 3-8, and only for long runs at levels 9-10
+v1.12.0	fce47a3a9f8f6b0f3953710e374482713e78ad68	programs/util.h	pending	-	cli: set-user-ID bits are not copied without the source's ownership
+v1.12.0	35024b249f1bae9279d0ce9359954fbf108f6b0b	programs/util.h	pending	-	cli: use mode_t for permissions and drop NEWS entry
+v1.12.0	89874df366bae716821f09e6a3494a4e9445e5af	lib/lz4frame.c	pending	-	lz4frame: LZ4F_compressBegin() rejects invalid frame descriptor flags
+v1.12.0	c8efd596a295031cc80b935634a5759e9a9c2714	programs/bench.c	pending	-	bench: don't use uninitialized file sizes when input is truncated
+v1.12.0	42a61285642d8644100a31742141029df921e31c	lib/lz4.c	pending	-	lz4: accept an empty block with matchlength bits into zero capacity
+v1.12.0	fcbb940e155f84d5718283964264d0301d7c4569	programs/util.h	pending	-	cli: fix Win32 memory leak for '.' and '..' in UTIL_prepareFileList()
+v1.12.0	71912eb7bb035303140fdef10ab065e22415cd89	lib/lz4frame.c	pending	-	lz4frame: invalidate decompression context on error until reset
+v1.12.0	2f98d239fb6283e1fa620e9ba44959b1ff90bbd5	lib/lz4frame.c,lib/lz4frame.h	pending	-	lz4frame: add LZ4F_ERROR_decompressionState_needsReset error code
+v1.12.0	f14a38dfec4f83e7368affc17752a5487bdcda7e	lib/lz4.h	pending	-	doc: in-place decompression assumes valid compressed input
+v1.12.0	e32751535ae745b55667605b23bceb9fef172112	lib/lz4file.c	pending	-	lib: harden lz4file.c against size/offset overflows and sticky write errors
+v1.12.0	8ea12870852f3e2fe365e7836e058c3b326512a6	lib/lz4hc.c	pending	-	lz4hc: speed up the hash chain search without a dictionary
+v1.12.0	09257773ce31490703067e17aea3babe2747924c	lib/lz4frame.c,lib/lz4frame.h,programs/lz4io.c	pending	-	lz4frame: document preferences contract and use internal LZ4F_blockSize()
+v1.12.0	d96e551de8d841c382c4c4a51b9ee4e5ed9c71d4	lib/lz4.h	pending	-	doc: clarify in-place decompression memory bounds on malformed input
+v1.12.0	e99574b0f5ad7ade71a6a6e8e6c7fe5cc1f2c6ea	programs/threadpool.c	pending	-	programs: harden threadpool.c partial-init cleanup, Win32 handles, and calloc calls
+v1.12.0	cee19bcce9a0dac8eabbdebbc6b035d69b3cfddb	lib/lz4frame.c	pending	-	lz4frame: assert non-NULL dictionary when dictSize > 0
+v1.12.0	8e3066e749bab9283bb4f8dc9f1001a653cfbcae	programs/lz4cli.c	pending	-	cli: keep operands before late multiple-input modes
+v1.12.0	1f0e6710fffe4b90f60e44d492dc69936a753627	programs/lz4cli.c	pending	-	cli: retain explicit stdin in multiple-input operations
+v1.12.0	d272d613243de9c8cbc2f6ebaefddb313c182479	lib/lz4hc.c	pending	-	lz4hc: preload next chain distance in LZ4HC_InsertAndGetWiderMatch()
+v1.12.0	bbbcc81210cff0076f178ff6ed137c5426d32a0f	programs/lz4io.c	pending	-	cli: protect redirected stdin from same-file output
+v1.12.0	afebcee2c09c453951237f04f03475f53cf95de6	programs/lz4io.c	pending	-	cli: report list output write failures
+v1.12.0	b2d7d5c82921ed430d51f970d019dd2ac1b8b549	programs/lz4io.c	pending	-	cli: pass through inputs shorter than the magic number
+v1.12.0	8aa63c327e750d399c18fe0f7f3c9cf4930d092e	programs/bench.c	pending	-	bench: fail when writing benchmark output fails
+v1.12.0	dfff54ad3d35f3c9dd05326098bc0f9db0e97999	programs/lz4cli.c	pending	-	cli: avoid a misleading content-size warning for regular stdin
+v1.12.0	ea619fe3ad04fe120431cb1b8b53cdff292eb072	lib/lz4hc.c	pending	-	lz4hc: specialize optimal parser for noExtDict/ratio and hoist maxLength check
+v1.12.0	c3d8c9c0c986e2609d9aa7b00364ba5c4bb96919	programs/bench.c	pending	-	bench: accept an empty dictionary file
+v1.12.0	2b28b78050dcd5bbd3cdfb0cd974cc3e0400f2e1	programs/lz4cli.c	pending	-	cli: recognize lz4c32 as a legacy command alias
+v1.12.0	ec3fe4ccc1c1679b1ff7d4ccf46395dea1fee8c5	lib/lz4hc.c	pending	-	lz4hc: preload hash4Table entry in LZ4MID_compress()
+v1.12.0	440518e767ccf025ac0fb00a7e50ae7207f31f07	lib/lz4file.h	pending	-	doc: clarify file API ownership and buffered write errors
+v1.12.0	054098a0ad323a72f4a97c34cc34fa6ab1bf9298	programs/lz4cli.c	pending	-	doc: update default-output behavior in manpage and lz4 -H
+v1.12.0	cb916d702af4221f308127b2d85a49b7758aeb07	lib/lz4.h,lib/lz4hc.h	pending	-	doc: clarify LZ4_initStream* vs LZ4_resetStream* contract
+v1.12.0	369f15687014563f320dcb427355f87b301bb124	lib/lz4frame.c	pending	-	lz4frame: avoid O(N^2) rescanning in progressive decoding
+v1.12.0	c276346b5d2ae49524c021cb7e2328ece4d7a39a	programs/lz4io.c	pending	-	lz4io: guard --list contentSize overflow and legacy progress division
+v1.12.0	6f6bc054496f3fa3d68ca5b798c1af4c68d1a98c	programs/lz4io.c	pending	-	lz4io: simplify and align contentSize overflow check
+v1.12.0	52c8260a8b656d81a1b34b810a753891f528c8e2	programs/lz4io.c	pending	-	cli: reuse MT decompression pipeline across files and decode small files synchronously
+v1.12.0	c6f7987fba0905edae1db9395ef1bc84e8f5f40e	programs/lz4io.c	pending	-	cli: avoid extra #if LZ4IO_MULTITHREAD blocks around dRess_t.mt
+v1.12.0	752b21731f9e9acafb23fa48c6b1e3739af5986c	programs/lz4io.c	pending	-	cli: embed LZ4IO_frameCheck_t in LZ4IO_dMT_s to avoid duplicating hPool/xxh
+v1.12.0	394020073719e6c90edef6871ab27b8f7d5d55c7	lib/lz4.c	pending	-	lib: keep decompress-continue state unchanged on wrap error
+v1.12.0	8ed17d9d07b029a6291d4851bd31cd2b3eab09ac	lib/lz4frame.c	pending	-	lz4frame: keep dctx unchanged when LZ4F_getFrameInfo() fails
+v1.12.0	122ccdadfa6515798c59d48f62ba6d4a78dd3e71	lib/lz4.c,lib/lz4hc.c	pending	-	lib: attaching an empty dictionary replaces the stream history
+v1.12.0	12ee2ae8af3b8e59acfab352b7167042f4ace037	lib/lz4.c	pending	-	lib: clear ip - 1 in hash table when fillOutput truncates a match
+v1.12.0	5a5e9db9de9d35fefe2da39d19ee8f1454348055	programs/lz4io.c	pending	-	cli: pack small concatenated frames into shared output buffers in MT decompression
+v1.12.0	5c71285cdd9dac9797c411b14623c22d8e40b0fc	programs/lz4io.c	pending	-	cli: simplify LZ4FChunkToHash to a fixed-size slice array
+v1.12.0	848b5b40593823be240570f4c61bbbc8c8b4cca4	lib/lz4frame.c	pending	-	lz4frame: cap skippable frame nextSrcSizeHint below LZ4F_isError() range
+v1.12.0	8d78268628a1dbf85f512e5a5c344b34daa171ac	lib/lz4frame.c	pending	-	lz4frame: use LZ4F_returnErrorCode(LZ4F_ERROR_maxCode) for hint cap
+v1.12.0	704048d50f780fa0505e12f26702e4e14066b497	lib/lz4file.c,lib/lz4frame.c,lib/lz4frame.h	pending	-	lz4frame: rename LZ4F_errorCodes enum to LZ4F_ErrorEnum (keep compat typedef)
+v1.12.0	ccae8875babdd6e9a1ecf25588b0b7713fd64f80	lib/lz4frame.c	pending	-	lz4frame: introduce LZ4F_encodeError() and LZ4F_maxValidResult()
+v1.12.0	fe57e282e4b1e5e313ab9b3fbfc2cfb6dbc14c81	lib/lz4file.c,lib/lz4frame.c,lib/lz4frame.h	pending	-	lz4frame: expose LZ4F_encodeError() in static API, deduplicate lz4file/frametest
+v1.12.0	7d8015e4c5ee4f95e56a50fe95db0b539997237c	lib/lz4frame.c	pending	-	lz4frame: align LZ4F_getFrameInfo() definition return type with header (size_t)
+v1.12.0	88976078706f655116bd0577340f19d1ff26e1ad	lib/lz4frame.c,lib/lz4frame.h	pending	-	lz4frame: inline internal LZ4F_encodeError calls, harden/doc/test static API
+v1.12.0	d33d3a443be65154c2e0bea10ac3c44cb4769c59	lib/lz4file.c,lib/lz4frame.c	pending	-	lz4frame, lz4file: validate frame descriptor flags early
+v1.12.0	b86f854f1af2916bbfaf27c59961a68ba89c7085	lib/lz4frame.c	pending	-	lz4frame: handle zero-size NULL buffers via empty sentinel pointers
+v1.12.0	6dacf100c26b651b0fb0c24cd99f2583753e8727	lib/lz4frame.c	pending	-	lz4frame: satisfy Clang Static Analyzer invariants and simplify compressFrame
+v1.12.0	d2a4729fab89b9f13f16fa2239da8bb19ab8b804	programs/lz4io.c	pending	-	lz4io: do not fclose(stdin) or fclose(stdout) on input/output completion
+v1.12.0	facec1f6e899d43e468d4570c33c3c4bd7bbd31b	lib/lz4frame.c	pending	-	lz4frame: decode linked blocks directly into dst when room permits
+v1.12.0	2df5236bbdbb533438c6759662ef0ae889d3debf	programs/lz4io.c,programs/util.h	pending	-	cli: unlink and recreate regular/symlink outputs on overwrite
+v1.12.0	abe74c1309408689bc73283521af32c40f755596	lib/lz4.c	pending	-	lz4: strengthen 32-bit compression bounds checks
+v1.12.0	be335fe86737f80050784c7791b562f5fd5a7bd0	lib/lz4file.c	pending	-	lz4file: avoid block-by-block input cap in LZ4F_read() for linked frames and pipes
+v1.12.0	7673978ad43fb39d9bf453f94c94ca5a34f80c52	programs/bench.c,programs/bench.h,programs/lorem.c,programs/lorem.h,programs/lz4cli.c,programs/lz4conf.h,programs/lz4io.c,programs/lz4io.h,programs/platform.h,programs/threadpool.c,programs/threadpool.h,programs/timefn.c,programs/timefn.h,programs/util.c,programs/util.h	pending	-	Avoid referencing outdated FSF address
+v1.12.0	fa8cf3432025a0ca3791457f21974ba9d5575857	lib/lz4frame.c	pending	-	lz4frame: use tmpBuff prefix mode for linked unstable updates <= 64 KB
+v1.12.0	7c44563ea18cddde2a7ed703b147da192c80071d	lib/lz4hc.c	pending	-	lz4hc: skip redundant chainTable init/copy and non-opt workspace allocation
+v1.12.0	fbbf477f50f30f1889c5e7525278361d831e7d9a	lib/lz4.c	pending	-	lz4: isolate 32-bit dictionary bounds fallback
+v1.12.0	54a0b3cefd73deee3a85ec66d70e007bbeab2348	lib/lz4frame.c	pending	-	lz4frame: lazily allocate dctx tmp buffers and bound direct decode by contentSize
+v1.12.0	4f844f694797fda23360170271fbbf39d3f1594c	lib/lz4frame.c	pending	-	lz4frame: lazily allocate cctx tmpBuff and remove compressFrame 5 MB hack
+v1.12.0	badbee0019f3d8a9499a270cfd44c4535005cd12	lib/lz4.c	pending	-	lz4: branchless extDict 18-byte fast path with dictFloor and 64 KB prefix handoff
+v1.12.0	aa0b027d8a129abfade6e4e24f111ba920a60e5f	lib/lz4.c	pending	-	lz4: simplify extDict fast path and 64 KB handoff
+v1.12.0	b7952af8d23654a776a65745efa0f5f92216d7f9	lib/lz4.c	pending	-	lz4: route usingExtDict with NULL dictEnd to safe_decode
+v1.12.0	4f3a7f68487438ffb9f6ad6839698d9143dd283b	lib/lz4hc.c	pending	-	lz4hc: don't reuse lz4mid positions after a level change
+v1.12.0	b3da4254863b363c8fa0007f9a95d4bc9c38c0fb	lib/lz4hc.c	pending	-	lz4hc: drop incompatible history via LZ4_resetStreamHC_fast() on lz4mid boundary
+v1.12.0	4fdcdc1893f0a93384074df516f3e658d49c4527	lib/lz4hc.c	pending	-	lz4hc: keep LZ4HC_hasPositions() guard in LZ4_setCompressionLevel()
+v1.12.0	f1a30ae498ada1a8afbc5c24047e1eb19c14bb06	lib/lz4.c	pending	-	lz4: assert non-NULL buffers on positive sizes and avoid NULL-32 UB on outputSize == 0
+v1.12.0	e0aa2aba754bf6125198cb8670ebb807fe2644e2	lib/lz4.c	pending	-	Validate input sizes and empty blocks before stream state mutation
+v1.12.0	eb647acc5350222919c6bc21553899ddf823cc9e	lib/lz4.c	pending	-	lz4: move srcSize check from LZ4_compress_fastReset_unguarded() to public wrapper
+v1.12.0	67dc81b25c759654e4ae87ae6eb0e7630c991021	lib/lz4.c	pending	-	lz4: preserve Note 3 segment drop for non-contiguous 0-byte blocks
+v1.12.0	8625d39a8d958e9b7614de692d9f7d0993f4d2ba	lib/lz4.c	pending	-	lz4: assert(dictionary != NULL) for dictSize > 0 in LZ4_loadDict_internal()
+v1.12.0	e7f4e50f833f2788db39815b4c435b66d5a9fb99	lib/lz4hc.c	pending	-	Validate HC streaming inputs and NULL dictionaries before state mutation
+v1.12.0	75a468a48d9a7fbabad4c8d22022cc49539a8940	lib/lz4hc.c	pending	-	lz4hc: preserve segment window advance for non-contiguous 0-byte blocks
+v1.12.0	dbf3c319f9f8afafc1ce69c56ba5f5040aef04d4	lib/lz4hc.c	pending	-	lz4hc: assert(dictionary != NULL) for dictSize > 0 in LZ4_loadDictHC()
+v1.12.0	ec688e808cd39753b980911624464b23d69f4495	programs/lz4io.c	pending	-	cli: do not follow a name swapped for an existing output on overwrite (#2281 follow-up)
+v1.12.0	37c893c0e8e86d2aecb036328e8dc1a5ad4cf66d	programs/lz4io.c	pending	-	cli: simplify LZ4IO_openDstFile() in-place reopen path
+v1.12.0	401e54b2d456bb3f65907fec80fc9e7ab5ee5f6a	lib/lz4hc.c	pending	-	lz4hc: detach dictCtx when LZ4_saveDictHC truncates the prefix
+v1.12.0	e1b7b3cfe5547eb7273178ef19754843703f689d	lib/lz4.c,lib/lz4hc.c	pending	-	lz4hc, lz4: fix 2 GB empty-prefix reset and NULL pointer UB
+v1.12.0	aa970d9bb5d443e812dd54090bc4b9eafdb52c9a	lib/lz4.c,lib/lz4hc.c	pending	-	Use memmove for in-place compression last literals
+v1.12.0	ac0ff49f180433ac8497e30de00ddacd016dc458	lib/lz4frame.c	pending	-	lz4frame: make LZ4F_getFrameInfo() read-only and skip 0-byte allocations
+v1.12.0	7cfb336e2e76bf3de0a30682b6e44d2145bb79a3	lib/lz4.c	pending	-	lz4: avoid out-of-bounds end pointers in LZ4_decompress_generic()
+v1.12.0	085ae19ef0cf48e0e8a25688482cef69e849acda	lib/lz4.c,lib/lz4.h,lib/lz4hc.c,lib/lz4hc.h	pending	-	doc: clarify that LZ4_attach_*dictionary() arguments must not alias
+v1.12.0	37a2b8bc638d470e7c300ded4271f25123355c60	lib/lz4hc.c	pending	-	lz4hc: include incoming srcSize in >2 GB overflow check
+v1.12.0	0dde6c659069f81059499ba9ccca6c9851d81b34	programs/lz4io.c	pending	-	lz4io: bound allocations in LZ4IO_decodeMozLZ4()
+v1.12.0	38338f6e67e159ab978d814bfcefebe9bf7474a6	programs/util.h	pending	-	cli: deduplicate file-list buffer append in UTIL_appendFileList()
+v1.12.0	4ebef7c5814364ad655a9a38ed3d124b4f765e29	programs/lz4io.c	pending	-	cli: avoid seeking on pipes when decoding skippable frames
+v1.12.0	45d1f8612a1e6df1f0bf5fe0a68aaf2de4728313	lib/lz4frame.c	pending	-	lib/lz4frame.c: #define GB as unsigned int
+v1.12.0	9b35e9834dab239b3516291fa064ce3db728f464	lib/lz4frame.c	pending	-	lz4frame: avoid out-of-bounds pointer underflow in LZ4F_moveDictBeforeTmpOut()
+v1.12.0	d9e660626edd2fb4c92b261ea7cafc505e3e3ff2	lib/xxhash.c,lib/xxhash.h	pending	-	xxhash: update to upstream dev (xxh32_xxh64 variant)
+v1.12.0	50a343759a43eabd82468bbe332730f6e7731416	lib/lz4.c	pending	-	lz4: use remaining-size checks instead of uptrval casts in LZ4_decompress_generic()
+v1.12.0	313fa631df84151dc66eea9f6be56c2191739033	lib/lz4.c	pending	-	lz4: simplify long-literal bounds check in fast decode loop
+v1.12.0	64307ea5d213fe064800dd2d22644da21483ec4e	lib/lz4.c	pending	-	lz4: avoid 32-bit (match + dictSize) wraparound in safe decode loop
+v1.12.0	c868b9d39629e8ad4da08fb2b95f8a214e6602c6	lib/lz4.c,lib/lz4.h	pending	-	lz4: add LZ4_STATIC_LINKING_ONLY_DISABLE_DECOMPRESS_FAST to compile out LZ4_decompress_fast*() (#2302)
