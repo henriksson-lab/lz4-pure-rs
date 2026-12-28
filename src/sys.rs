@@ -4632,6 +4632,15 @@ impl HcTables {
         }
     }
 
+    #[inline]
+    fn link(&mut self, index: u32, hash: usize) {
+        let slot = &mut self.hash[hash];
+        // Wraps if a level change left other entries in the table.
+        let delta = index.wrapping_sub(*slot).min(LZ4_DISTANCE_MAX as u32);
+        self.chain[index as usize & LZ4_DISTANCE_MAX] = delta as u16;
+        *slot = index;
+    }
+
     /// `LZ4HC_Insert()`: insert all positions of `src` before `target`.
     /// `offset` is the index of `src[0]`.
     #[inline]
@@ -4640,12 +4649,7 @@ impl HcTables {
         // Bytes which left the window are out of reach for later matches.
         let start = self.next_to_update.max(offset) - offset;
         for pos in start as usize..end {
-            let index = offset + pos as u32;
-            let slot = &mut self.hash[hash4_hc(src, pos)];
-            // Wraps if a level change left other entries in the table.
-            let delta = cmp::min(index.wrapping_sub(*slot), LZ4_DISTANCE_MAX as u32);
-            self.chain[index as usize & LZ4_DISTANCE_MAX] = delta as u16;
-            *slot = index;
+            self.link(offset + pos as u32, hash4_hc(src, pos));
         }
         self.next_to_update = self.next_to_update.max(offset + end as u32);
     }
@@ -5035,6 +5039,9 @@ fn hc_compress_chain<const PATTERN_ANALYSIS: bool, const NO_EXT: bool>(
     let mut overflow: Option<(usize, usize)> = None;
 
     'main: while ip <= mflimit {
+        if NO_EXT && ip - anchor >= HC_LITERAL_SCAN_THRESHOLD {
+            ip = hc_skip_literals(full, window, ip, mflimit, attempts);
+        }
         let mut m1 =
             find_hc_match::<PATTERN_ANALYSIS, NO_EXT>(full, window, ip, match_limit, attempts);
         if m1.len < MINMATCH {
@@ -5300,6 +5307,56 @@ fn hc_optimal_dispatch<const FAVOR_DEC_SPEED: bool, const NO_EXT: bool>(
     }
 }
 
+// Wait for a stretch of misses before paying for a separate scan.
+const HC_LITERAL_SCAN_THRESHOLD: usize = 32;
+
+/// Scan a run of literals without pricing or extending matches. Until
+/// four bytes agree the optimal parser cannot switch chains. Stop for
+/// repeated bytes so the regular search can perform pattern analysis.
+/// Only used with contiguous history and no attached dictionary.
+#[inline(never)]
+fn hc_skip_literals(
+    src: &[u8],
+    window: &mut HcWindow<'_>,
+    mut ip: usize,
+    limit: usize,
+    attempts: usize,
+) -> usize {
+    debug_assert!(window.low == 0 && window.base == 0 && window.attached.is_none());
+    let offset = window.offset;
+    let tables = &mut window.tables;
+    tables.insert_until(src, offset, ip);
+    // A previous wider search can already have inserted later positions.
+    if tables.next_to_update != offset + ip as u32 {
+        return ip;
+    }
+    'positions: while ip < limit {
+        let pattern = read_u32(&src[ip..]);
+        if is_repeated_pattern(pattern) {
+            break;
+        }
+        let index = offset + ip as u32;
+        let lowest = offset.max(index - LZ4_DISTANCE_MAX as u32);
+        let hash = hash4_hc(src, ip);
+        let mut candidate = tables.hash[hash];
+        for _ in 0..attempts {
+            if candidate < lowest {
+                break;
+            }
+            if candidate >= index || read_u32(&src[(candidate - offset) as usize..]) == pattern {
+                break 'positions;
+            }
+            candidate -= u32::from(tables.chain[candidate as usize & LZ4_DISTANCE_MAX]);
+        }
+        // Preserve the exact history of one ordinary miss. Leave the
+        // first possible match for the caller, including the last position.
+        tables.link(index, hash);
+        ip += 1;
+    }
+    tables.next_to_update = offset + ip as u32;
+    ip
+}
+
 /// `LZ4HC_compress_optimal()` (levels 10 to 12): prices all positions of a
 /// window of up to `LZ4_OPT_NUM` bytes, then encodes the cheapest path.
 /// `ATTEMPTS_SEQ` is the search budget at positions which can only save a
@@ -5342,6 +5399,9 @@ fn hc_compress_optimal<
     let mut overflow: Option<(usize, usize)> = None;
 
     'main: while ip <= mflimit {
+        if NO_EXT && ip - anchor >= HC_LITERAL_SCAN_THRESHOLD {
+            ip = hc_skip_literals(full, window, ip, mflimit, ATTEMPTS);
+        }
         let lit_len = hc_priced_litlen(ip - anchor);
         let first = find_hc_longest_match::<FAVOR_DEC_SPEED, ATTEMPTS, NO_EXT>(
             full,
@@ -6317,7 +6377,6 @@ fn find_hc_wider_match<
         let dist_next_match = next_in_chain(candidate_log + match_chain_pos as u32);
         attempts -= 1;
         let candidate = (candidate_log - offset) as usize;
-        let mut match_len = 0usize;
         // A better chain, or a block which was cut by `fill`, can lead to the
         // last 3 bytes of the external dictionary. Upstream can't read 4 bytes
         // there.
@@ -6348,7 +6407,6 @@ fn find_hc_wider_match<
                 };
                 let back = count_back(src, ip, candidate, back_limit);
                 let len = forward + back;
-                match_len = len;
                 if len > best.len {
                     best = HcMatch {
                         start: ip - back,
@@ -6359,28 +6417,30 @@ fn find_hc_wider_match<
                         break;
                     }
                 }
-            }
-        }
-
-        if CHAIN_SWAP && match_len == best.len && candidate + best.len <= ip {
-            let mut distance_to_next: u32 = 1;
-            let end = best.len.saturating_sub(MINMATCH - 1);
-            let mut accel = 1usize << 4;
-            let mut pos = 0usize;
-            while pos < end {
-                let candidate_dist = next_in_chain(candidate_log + pos as u32);
-                let step = accel >> 4;
-                accel += 1;
-                if candidate_dist > distance_to_next {
-                    distance_to_next = candidate_dist;
-                    match_chain_pos = pos;
-                    accel = 1usize << 4;
+                // A four-byte match has only one chain. Until a longer match
+                // is found, match_chain_pos is zero and dist_next_match already
+                // holds that link. The best length never decreases.
+                if CHAIN_SWAP && len == best.len && len > MINMATCH && candidate + len <= ip {
+                    let mut distance_to_next: u32 = 1;
+                    let end = best.len - (MINMATCH - 1);
+                    let mut accel = 1usize << 4;
+                    let mut pos = 0usize;
+                    while pos < end {
+                        let candidate_dist = next_in_chain(candidate_log + pos as u32);
+                        let step = accel >> 4;
+                        accel += 1;
+                        if candidate_dist > distance_to_next {
+                            distance_to_next = candidate_dist;
+                            match_chain_pos = pos;
+                            accel = 1usize << 4;
+                        }
+                        pos += step;
+                    }
+                    if distance_to_next > 1 {
+                        candidate_log -= distance_to_next;
+                        continue;
+                    }
                 }
-                pos += step;
-            }
-            if distance_to_next > 1 {
-                candidate_log -= distance_to_next;
-                continue;
             }
         }
 
@@ -13312,6 +13372,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hc_literal_scan_preserves_history_and_stops_before_matches() {
+        let start = HC_LITERAL_SCAN_THRESHOLD;
+        // Every four-byte prefix is unique until the first repeated region.
+        let mut src: Vec<u8> = (0..=254).collect();
+        src.extend(0..64);
+        let offset = HC_OFFSET + 37;
+        for (limit, expected) in [(200, 200), (300, 255)] {
+            let mut scanned = HcTables::new();
+            let mut window = HcWindow {
+                tables: &mut scanned,
+                offset,
+                low: 0,
+                base: 0,
+                attached: None,
+            };
+            assert_eq!(
+                hc_skip_literals(&src, &mut window, start, limit, 256),
+                expected
+            );
+            let mut ordinary = HcTables::new();
+            ordinary.insert_until(&src, offset, expected);
+            assert_eq!(scanned.next_to_update, ordinary.next_to_update);
+            assert_eq!(scanned.hash, ordinary.hash);
+            assert_eq!(scanned.chain, ordinary.chain);
+        }
+        // A byte run needs the full parser even without a prior occurrence.
+        src[100..108].fill(0xff);
+        let mut tables = HcTables::new();
+        let mut window = HcWindow {
+            tables: &mut tables,
+            offset,
+            low: 0,
+            base: 0,
+            attached: None,
+        };
+        assert_eq!(hc_skip_literals(&src, &mut window, start, 300, 256), 100);
+        // A wider search may already have populated positions ahead of ip.
+        assert_eq!(hc_skip_literals(&src, &mut window, start, 300, 256), start);
+        assert_eq!(window.tables.next_to_update, offset + 100);
     }
 
     #[test]
