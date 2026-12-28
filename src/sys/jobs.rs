@@ -16,23 +16,67 @@ struct Job {
 impl Job {
     fn compress(&mut self, stream: &mut FrameStream, prefs: &FramePrefs, dict: Option<&CDictCtx>) {
         let (history, content) = self.input.split_at(self.prefix);
-        if !self.raw {
-            if history.is_empty() {
-                stream.start(prefs, dict, None);
-            } else {
-                stream.start(prefs, None, Some(history));
-            }
-        }
         let block_size = block_max_size(prefs.block_size_id);
         self.output
             .resize(blocks_bound(content.len(), block_size, prefs), 0);
-        let written = make_blocks(&mut self.output, content, block_size, prefs, |src, dst| {
-            if self.raw {
-                None
-            } else {
-                stream.compress(prefs, dict, src, dst)
+        let written = if !self.raw
+            && !prefs.block_independent
+            && dict.is_none()
+            && prefs.compression_level >= LZ4HC_CLEVEL_MIN
+        {
+            // The whole linked job is contiguous. Borrow the prefix and all
+            // earlier blocks in place instead of rebuilding a history buffer
+            // for each block as required for arbitrary streaming input.
+            let level = prefs.compression_level;
+            let hc = stream.hc.get_or_insert_with(HcStreamCtx::boxed);
+            hc.reset_fast(level);
+            hc.init_internal(self.input.as_ptr() as usize);
+            hc.end = hc.end.wrapping_add(self.input.len());
+            let mut window = HcWindow {
+                tables: &mut hc.tables,
+                offset: hc.dict_limit as u32,
+                low: 0,
+                base: 0,
+                attached: None,
+            };
+            window
+                .tables
+                .load(history, window.offset, is_mid_level(level));
+            let offset = window.offset;
+            let mut end = self.prefix;
+            make_blocks(&mut self.output, content, block_size, prefs, |src, dst| {
+                let start = end;
+                end += src.len();
+                // Keep the same 64 KiB lookback as the streaming path.
+                let base = start.saturating_sub(LZ4_HISTORY_MAX);
+                window.offset = offset + base as u32;
+                hc_compress(
+                    &mut window,
+                    &self.input[base..end],
+                    dst,
+                    start - base,
+                    level,
+                    prefs.favor_dec_speed,
+                    false,
+                )
+                .map(|(len, _)| len)
+            })
+        } else {
+            if !self.raw {
+                if history.is_empty() {
+                    stream.start(prefs, dict, None);
+                } else {
+                    stream.start(prefs, None, Some(history));
+                }
             }
-        })
+            make_blocks(&mut self.output, content, block_size, prefs, |src, dst| {
+                if self.raw {
+                    None
+                } else {
+                    stream.compress(prefs, dict, src, dst)
+                }
+            })
+        }
         .expect("job output has worst-case capacity");
         self.output.truncate(written);
     }
@@ -320,4 +364,47 @@ fn launches_workers_on_demand_and_drains_in_order() {
         assert!(jobs.emit(&mut [0; 119], true, true).unwrap() > 0);
     }
     assert_eq!(jobs.recycled.len(), 4);
+}
+
+#[test]
+fn linked_hc_jobs_match_streaming_history() {
+    let mut stream = FrameStream::default();
+    let mut job = Job {
+        input: (0..LZ4_HISTORY_MAX + 3 * 65536 + 37)
+            .map(|i| ((i % 251) ^ ((i / 197) % 17)) as u8)
+            .collect(),
+        ..Default::default()
+    };
+    // Span multiple blocks with a run longer than the match window.
+    job.input[100_000..235_000].fill(42);
+    for (level, prefix) in [
+        (12, 0),
+        (2, 71),
+        (9, LZ4_HISTORY_MAX),
+        (10, 3),
+        (12, LZ4_HISTORY_MAX),
+    ] {
+        let prefs = FramePrefs {
+            block_size_id: 4,
+            compression_level: level,
+            block_checksum: true,
+            favor_dec_speed: prefix != 0,
+            ..Default::default()
+        };
+        job.prefix = prefix;
+        job.compress(&mut stream, &prefs, None);
+
+        let mut reference = FrameStream::default();
+        let (history, content) = job.input.split_at(prefix);
+        reference.start(&prefs, None, (prefix != 0).then_some(history));
+        let mut expected = vec![0; blocks_bound(content.len(), 65536, &prefs)];
+        let n = make_blocks(&mut expected, content, 65536, &prefs, |src, dst| {
+            reference.compress(&prefs, None, src, dst)
+        })
+        .unwrap();
+        assert!(
+            job.output == expected[..n],
+            "level {level}, prefix {prefix}"
+        );
+    }
 }

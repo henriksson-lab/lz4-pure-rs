@@ -5246,10 +5246,10 @@ fn hc_add_match<const FAVOR_DEC_SPEED: bool>(
     let targets = &mut opt[cur + MINMATCH..=cur + found.len];
     for (i, slot) in targets.iter_mut().enumerate() {
         let len = i + MINMATCH;
-        let mut price = base_price;
-        if len >= 15 + MINMATCH {
-            price += (1 + ((len - (15 + MINMATCH)) / 255) as i32) * HC_PRICE_SCALE;
-        }
+        // Extension bytes start at lengths 19, 274, 529 and so on.
+        // Priced lengths are below LZ4_OPT_NUM, so 32-bit math suffices.
+        let extra = (len as u32 + 255 - (15 + MINMATCH as u32)) / 255;
+        let price = base_price + extra as i32 * HC_PRICE_SCALE;
         // On equal price, `favorDecSpeed` keeps the existing solution.
         if cur + len > priced_end || price <= slot.price - i32::from(FAVOR_DEC_SPEED) {
             *slot = HcOptimal {
@@ -5258,10 +5258,14 @@ fn hc_add_match<const FAVOR_DEC_SPEED: bool>(
                 mlen: len as u32,
                 litlen: 0,
             };
-            if len == found.len {
-                last_pos = last_pos.max(cur + len);
-            }
         }
+    }
+    // Positions beyond the previous end were trailing literals or unpriced.
+    // Only the final slot can extend the search, and unpriced slots are
+    // always written above.
+    let end = cur + found.len;
+    if end > last_pos && opt[end].off != 0 {
+        last_pos = end;
     }
     let end_price = opt[last_pos].price;
     for lit_len in 1..=TRAILING_LITERALS {
@@ -5300,6 +5304,8 @@ fn hc_optimal_dispatch<const FAVOR_DEC_SPEED: bool, const NO_EXT: bool>(
 /// window of up to `LZ4_OPT_NUM` bytes, then encodes the cheapest path.
 /// `ATTEMPTS_SEQ` is the search budget at positions which can only save a
 /// sequence.
+// Keep each level's search loop separate from the other two in the dispatcher.
+#[inline(never)]
 fn hc_compress_optimal<
     const ATTEMPTS: usize,
     const ATTEMPTS_SEQ: usize,
@@ -8990,6 +8996,36 @@ mod tests {
             }
             LZ4F_freeCompressionContext(ctx);
         }
+    }
+
+    #[test]
+    fn hc_prices_extension_bytes_and_respects_tied_literals() {
+        let empty = HcOptimal {
+            price: 0,
+            off: 0,
+            mlen: 1,
+            litlen: 0,
+        };
+        let mut opt = [empty; LZ4_OPT_NUM + TRAILING_LITERALS];
+        let found = HcMatch {
+            start: 0,
+            off: 42,
+            len: LZ4_OPT_NUM - 1,
+        };
+        hc_add_match::<false>(&mut opt, 0, found, 0);
+        for (len, slot) in opt.iter().enumerate().take(LZ4_OPT_NUM).skip(MINMATCH) {
+            let extensions = if len < 19 { 0 } else { 1 + (len - 19) / 255 };
+            assert_eq!(slot.price, (3 + extensions as i32) * HC_PRICE_SCALE);
+        }
+
+        // Shifting a seven-byte match by one byte ties the cost of
+        // following it with a literal. Only favorDecSpeed keeps the literal.
+        hc_set_literal(&mut opt[1], 1, HC_PRICE_SCALE);
+        let short = HcMatch { len: 7, ..found };
+        let end = hc_add_match::<true>(&mut opt, 0, short, 0);
+        assert_eq!(hc_add_match::<true>(&mut opt, 1, short, end), 7);
+        let end = hc_add_match::<false>(&mut opt, 0, short, 0);
+        assert_eq!(hc_add_match::<false>(&mut opt, 1, short, end), 8);
     }
 
     #[test]
