@@ -2,7 +2,7 @@
 //!
 //! Mirrors the upstream `lz4(1)` CLI for the subset of flags this binary
 //! supports: compress/decompress/test, write to stdout, force overwrite,
-//! and a numeric compression level (`-l 0..=12`). When neither `-z` nor
+//! worker selection and a numeric compression level (`-l 0..=12`). When neither `-z` nor
 //! `-d`/`-t` is given, the mode is inferred from the input filename — a
 //! `.lz4` extension selects decompression, anything else selects
 //! compression.
@@ -65,6 +65,14 @@ struct Cli {
     #[arg(long)]
     no_crc: bool,
 
+    /// Compression workers (0 selects automatically).
+    #[arg(short = 'T', long = "threads", conflicts_with = "single_thread")]
+    threads: Option<u32>,
+
+    /// Compress continuously on the caller, without job boundaries.
+    #[arg(long)]
+    single_thread: bool,
+
     /// Input file, or '-' for standard input.
     input: Option<PathBuf>,
 
@@ -73,6 +81,23 @@ struct Cli {
     /// Further input files in integrity test mode.
     #[arg(requires = "test")]
     additional: Vec<PathBuf>,
+}
+
+impl Cli {
+    fn workers(&self) -> u32 {
+        if self.single_thread {
+            return 0;
+        }
+        let requested = self
+            .threads
+            .or_else(|| std::env::var("LZ4_NBWORKERS").ok()?.parse().ok())
+            .unwrap_or_default();
+        if requested != 0 {
+            return requested;
+        }
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        cores.saturating_sub(1 + cores / 4).max(1) as u32
+    }
 }
 
 /// Operating mode selected from the CLI flags and/or input filename.
@@ -133,6 +158,7 @@ fn run(cli: Cli) -> io::Result<()> {
                 &mut reader,
                 &mut writer,
                 cli.level,
+                cli.workers(),
                 !(cli.no_crc || cli.no_frame_crc),
             )
         }
@@ -294,6 +320,7 @@ fn compress(
     reader: &mut dyn Read,
     writer: &mut dyn Write,
     level: u32,
+    workers: u32,
     checksum: bool,
 ) -> io::Result<()> {
     let mut buffer = vec![0u8; COPY_BUFFER_SIZE];
@@ -315,13 +342,17 @@ fn compress(
         } else {
             BlockMode::Linked
         })
-        .frame_jobs(true)
+        .workers(if used < COPY_BUFFER_SIZE { 0 } else { workers })
         .block_checksum(BlockChecksum::NoBlockChecksum)
         .checksum(if checksum {
             ContentChecksum::ChecksumEnabled
         } else {
             ContentChecksum::NoChecksum
         });
+    if workers == 0 && used == COPY_BUFFER_SIZE {
+        // Upstream saves linked history between 4 MiB updates in this mode.
+        builder.input_buffer_size(BlockSize::Max4MB);
+    }
     let mut encoder = builder.build(writer)?;
     encoder.write_all(&buffer[..used])?;
     if used == buffer.len() {
@@ -387,6 +418,35 @@ fn invalid_input(message: &'static str) -> io::Error {
 mod tests {
     use super::*;
 
+    #[test]
+    fn compression_worker_options() {
+        for (flag, count) in [("-T2", 2), ("--threads=4", 4), ("--single-thread", 0)] {
+            assert_eq!(Cli::parse_from(["lz4", flag]).workers(), count);
+        }
+        assert!(Cli::parse_from(["lz4", "-T0"]).workers() > 0);
+        assert!(Cli::try_parse_from(["lz4", "-T1", "--single-thread"]).is_err());
+    }
+
+    #[test]
+    fn single_thread_and_one_worker_match_their_upstream_frames() {
+        let input: Vec<_> = (0..4_300_031u64)
+            .map(|i| (((i * i) >> 12) ^ (i % 37)) as u8 & 7)
+            .collect();
+        // FNV-1a of v1.12.0 -1 -c with --single-thread and -T1.
+        for (workers, expected) in [(0, 0x4b04cd8a092cb132), (1, 0xf325a2b4b518badf)] {
+            let mut reader = ShortReads {
+                bytes: &input,
+                interrupt: false,
+            };
+            let mut frame = Vec::new();
+            compress(&mut reader, &mut frame, 1, workers, true).unwrap();
+            let hash = frame.iter().fold(0xcbf29ce484222325u64, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+            });
+            assert_eq!(hash, expected);
+        }
+    }
+
     struct ShortReads<'a> {
         bytes: &'a [u8],
         interrupt: bool,
@@ -421,7 +481,7 @@ mod tests {
                 interrupt: false,
             };
             let mut frame = Vec::new();
-            compress(&mut reader, &mut frame, 1, true).unwrap();
+            compress(&mut reader, &mut frame, 1, 2, true).unwrap();
             assert_eq!(frame[5], bd, "input length {len}");
             assert_eq!(frame[4], if len < 262_144 { 0x64 } else { 0x44 });
             let mut output = Vec::new();
@@ -433,8 +493,8 @@ mod tests {
     #[test]
     fn interrupted_reads_resume_between_and_within_frames() {
         let mut frames = Vec::new();
-        compress(&mut &b"first"[..], &mut frames, 1, true).unwrap();
-        compress(&mut &b"second"[..], &mut frames, 1, true).unwrap();
+        compress(&mut &b"first"[..], &mut frames, 1, 2, true).unwrap();
+        compress(&mut &b"second"[..], &mut frames, 1, 2, true).unwrap();
         let mut reader = BufReader::with_capacity(
             2,
             ShortReads {
@@ -463,7 +523,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("lz4-test-{}", std::process::id()));
         let bad = path.with_extension("bad");
         let mut frame = Vec::new();
-        compress(&mut &b"content"[..], &mut frame, 1, true).unwrap();
+        compress(&mut &b"content"[..], &mut frame, 1, 2, true).unwrap();
         File::create_new(&path).unwrap().write_all(&frame).unwrap();
         *frame.last_mut().unwrap() ^= 1;
         File::create_new(&bad).unwrap().write_all(&frame).unwrap();
