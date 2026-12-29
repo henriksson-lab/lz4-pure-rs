@@ -43,6 +43,11 @@ Positive counts use the same job boundaries and preserve output order. Workers
 start on demand and reuse their buffers. WebAssembly runs jobs on the caller.
 The `lz4file` and custom allocator APIs remain outside this port.
 
+Callers do not need to detect CPU features or select a SIMD implementation.
+For binaries distributed across different CPUs, keep Rust's default CPU
+settings for the target. Building with `-C target-cpu=native` can make the
+whole binary depend on instructions available only on newer CPUs.
+
 ## CLI
 
 The optional `cli` feature builds a single `lz4` binary using `clap`:
