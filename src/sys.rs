@@ -5308,7 +5308,7 @@ fn hc_optimal_dispatch<const FAVOR_DEC_SPEED: bool, const NO_EXT: bool>(
 }
 
 // Wait for a stretch of misses before paying for a separate scan.
-const HC_LITERAL_SCAN_THRESHOLD: usize = 4;
+const HC_LITERAL_SCAN_THRESHOLD: usize = 2;
 
 /// Scan a run of literals without pricing or extending matches. Until
 /// four bytes agree the optimal parser cannot switch chains. Stop for
@@ -5337,6 +5337,66 @@ fn hc_skip_literals(
     } else if tables.next_to_update > index {
         return ip;
     }
+    // A long literal run spends most of its time chasing hash collisions.
+    // Only build the filter after a sustained run with room to use it.
+    const MIN_SCAN: usize = 8192;
+    let end = if limit - ip >= 2 * MIN_SCAN {
+        ip + MIN_SCAN
+    } else {
+        limit
+    };
+    ip = hc_literal_range(src, tables, offset, ip..end, attempts, None);
+    if ip == end && ip < limit {
+        ip = hc_filter_literals(src, tables, offset, ip..limit, attempts);
+    }
+    tables.next_to_update = offset + ip as u32;
+    ip
+}
+
+// A 128 KiB bitset for long literal runs only. The regular hash and
+// chain tables stay authoritative, even when a bit is clear.
+const HC_SEEN_BITS: usize = 14;
+
+#[inline(never)]
+fn hc_filter_literals(
+    src: &[u8],
+    tables: &mut HcTables,
+    offset: u32,
+    range: std::ops::Range<usize>,
+    attempts: usize,
+) -> usize {
+    let mut seen = vec![0u64; 1 << HC_SEEN_BITS];
+    // Include all reachable prefixes, including those spanning the
+    // history boundary. Old bits may stay set as the window advances.
+    for pos in range.start.saturating_sub(LZ4_DISTANCE_MAX)..range.start {
+        hc_seen(&mut seen, read_u32(&src[pos..]));
+    }
+    hc_literal_range(src, tables, offset, range, attempts, Some(&mut seen))
+}
+
+/// Mark one four-byte prefix and report whether it might have appeared
+/// before. A collision only causes an ordinary chain search.
+#[inline(always)]
+fn hc_seen(seen: &mut [u64], pattern: u32) -> bool {
+    let h = pattern.wrapping_mul(2_654_435_761);
+    let slot = &mut seen[(h >> (32 - HC_SEEN_BITS)) as usize];
+    let mask = 1u64 << (h & 63);
+    let old = *slot;
+    *slot |= mask;
+    old & mask != 0
+}
+
+#[inline(always)]
+fn hc_literal_range(
+    src: &[u8],
+    tables: &mut HcTables,
+    offset: u32,
+    range: std::ops::Range<usize>,
+    attempts: usize,
+    mut seen: Option<&mut [u64]>,
+) -> usize {
+    let mut ip = range.start;
+    let limit = range.end;
     'positions: while ip < limit {
         let pattern = read_u32(&src[ip..]);
         if is_repeated_pattern(pattern) {
@@ -5346,21 +5406,29 @@ fn hc_skip_literals(
         let lowest = offset.max(index - LZ4_DISTANCE_MAX as u32);
         let hash = hash4_hc(src, ip);
         let mut candidate = tables.hash[hash];
-        for _ in 0..attempts {
-            if candidate < lowest {
-                break;
+        if candidate >= index {
+            break;
+        }
+        if seen
+            .as_deref_mut()
+            .is_none_or(|bits| hc_seen(bits, pattern))
+        {
+            for _ in 0..attempts {
+                if candidate < lowest {
+                    break;
+                }
+                if read_u32(&src[(candidate - offset) as usize..]) == pattern {
+                    break 'positions;
+                }
+                candidate -= u32::from(tables.chain[candidate as usize & LZ4_DISTANCE_MAX]);
             }
-            if candidate >= index || read_u32(&src[(candidate - offset) as usize..]) == pattern {
-                break 'positions;
-            }
-            candidate -= u32::from(tables.chain[candidate as usize & LZ4_DISTANCE_MAX]);
         }
         // Preserve the exact history of one ordinary miss. Leave the
         // first possible match for the caller, including the last position.
         tables.link(index, hash);
         ip += 1;
     }
-    tables.next_to_update = offset + ip as u32;
+
     ip
 }
 
@@ -13442,6 +13510,46 @@ mod tests {
         // A wider search may already have populated positions ahead of ip.
         assert_eq!(hc_skip_literals(&src, &mut window, start, 300, 256), start);
         assert_eq!(window.tables.next_to_update, offset + 100);
+    }
+
+    #[test]
+    fn hc_long_literal_scan_finds_old_and_new_prefixes() {
+        // The marker separates successive counters. Every four-byte
+        // window in this input is unique until we copy a prefix below.
+        let mut src = Vec::new();
+        for n in 0..30_000u16 {
+            src.extend_from_slice(&n.to_le_bytes());
+            src.extend_from_slice(&[0xfd, 0xfe]);
+        }
+        let start = 68_000;
+        let stop = 96_003;
+        // Keep windows that straddle the copied prefix unique.
+        src[stop - 3..stop].copy_from_slice(&[0xfa, 0xfb, 0xfc]);
+        let offset = HC_OFFSET + 37;
+        // A hit in seeded history at the maximum offset, then one
+        // recorded by the scan itself.
+        for distance in [LZ4_DISTANCE_MAX, 7_999] {
+            let from = stop - distance;
+            src.copy_within(from..from + MINMATCH, stop);
+            let mut scanned = HcTables::new();
+            scanned.insert_until(&src, offset, start - 1);
+            let mut window = HcWindow {
+                tables: &mut scanned,
+                offset,
+                low: 0,
+                base: 0,
+                attached: None,
+            };
+            assert_eq!(
+                hc_skip_literals(&src, &mut window, start, src.len() - MFLIMIT, 256),
+                stop
+            );
+            let mut expected = HcTables::new();
+            expected.insert_until(&src, offset, stop);
+            assert_eq!(scanned.next_to_update, expected.next_to_update);
+            assert_eq!(scanned.hash, expected.hash);
+            assert_eq!(scanned.chain, expected.chain);
+        }
     }
 
     #[test]
