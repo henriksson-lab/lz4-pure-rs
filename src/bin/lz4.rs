@@ -15,9 +15,10 @@
 //! `upstream/lz4/programs/lz4.1.md` for full upstream behaviour.
 
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{File, FileTimes, Metadata};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use clap::Parser;
 use lz4::liblz4::{BlockChecksum, BlockMode, BlockSize, ContentChecksum};
@@ -26,6 +27,9 @@ use lz4::liblz4::{BlockChecksum, BlockMode, BlockSize, ContentChecksum};
 /// decoder/writer. Sized to match the 256 KiB upstream block size so a full
 /// block is handed to `LZ4F_compressUpdate` in one call.
 const COPY_BUFFER_SIZE: usize = 256 * 1024;
+
+/// Output that is only discarded, so it needs no `--force` (upstream `nulmark`).
+const NULL_DEVICE: &str = if cfg!(windows) { "nul" } else { "/dev/null" };
 
 /// Parsed command-line arguments. See the module-level docs for the
 /// upstream CLI subset this struct models.
@@ -131,7 +135,7 @@ fn run(cli: Cli) -> io::Result<()> {
                 .chain(&cli.additional)
                 .map(|p| Some(p.as_path())),
         ) {
-            let result = open_input(path, cli.force).and_then(|mut reader| {
+            let result = open_input(path, cli.force).and_then(|(mut reader, _)| {
                 decompress_concatenated(&mut reader, &mut io::sink(), cli.no_crc, cli.no_frame_crc)
             });
             if let Err(err) = result {
@@ -150,25 +154,36 @@ fn run(cli: Cli) -> io::Result<()> {
         }
     }
 
+    let (mut reader, source) = open_input(input, cli.force)?;
+    let file = output
+        .as_deref()
+        .map(|path| create_output(path, cli.force, source.is_some()))
+        .transpose()?;
+    let mut writer: Box<dyn Write> = match &file {
+        Some(file) => Box::new(BufWriter::new(file)),
+        None => Box::new(BufWriter::new(io::stdout())),
+    };
     match mode {
-        Mode::Compress => {
-            let mut reader = open_input(input, cli.force)?;
-            let mut writer = create_output(output.as_deref(), cli.force)?;
-            compress(
-                &mut reader,
-                &mut writer,
-                cli.level,
-                cli.workers(),
-                !(cli.no_crc || cli.no_frame_crc),
-            )
-        }
+        Mode::Compress => compress(
+            &mut reader,
+            &mut writer,
+            cli.level,
+            cli.workers(),
+            !(cli.no_crc || cli.no_frame_crc),
+        )?,
         Mode::Decompress => {
-            let mut reader = open_input(input, cli.force)?;
-            let mut writer = create_output(output.as_deref(), cli.force)?;
             decompress_concatenated(&mut reader, &mut writer, cli.no_crc, cli.no_frame_crc)?;
-            writer.flush()
+            writer.flush()?;
         }
     }
+    drop(writer);
+
+    if let (Some(input), Some(source), Some(file)) = (input, source, file) {
+        if !source_replaced(input, &source) {
+            copy_attributes(&source, &file);
+        }
+    }
+    Ok(())
 }
 
 /// Chooses [`Mode::Compress`] or [`Mode::Decompress`] from the CLI flags,
@@ -251,8 +266,7 @@ fn same_file(input: &Path, output: &Path) -> bool {
     };
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        a.dev() == b.dev() && a.ino() == b.ino()
+        same_inode(&a, &b)
     }
     #[cfg(not(unix))]
     {
@@ -265,45 +279,112 @@ fn same_file(input: &Path, output: &Path) -> bool {
 }
 
 /// Opens the input as a buffered reader, falling back to stdin when the
-/// path is `None` or `-`.
-fn open_input(path: Option<&Path>, force: bool) -> io::Result<Box<dyn BufRead>> {
-    if let Some(path) = path.filter(|path| *path != Path::new("-")) {
-        if !force && std::fs::symlink_metadata(path)?.is_symlink() {
-            return Err(invalid_input(
-                "refusing symbolic link input without --force",
-            ));
-        }
+/// path is `None` or `-`. Also returns the metadata of a regular file, whose
+/// attributes the output gets; stdin gives none, even if redirected from a file.
+fn open_input(
+    path: Option<&Path>,
+    force: bool,
+) -> io::Result<(Box<dyn BufRead>, Option<Metadata>)> {
+    let Some(path) = path.filter(|path| *path != Path::new("-")) else {
+        return Ok((Box::new(BufReader::new(io::stdin())), None));
+    };
+    if !force && std::fs::symlink_metadata(path)?.is_symlink() {
+        return Err(invalid_input(
+            "refusing symbolic link input without --force",
+        ));
     }
-
-    match path {
-        None => Ok(Box::new(BufReader::new(io::stdin()))),
-        Some(path) if path == Path::new("-") => Ok(Box::new(BufReader::new(io::stdin()))),
-        Some(path) => Ok(Box::new(BufReader::new(File::open(path)?))),
-    }
+    let file = File::open(path)?;
+    let source = file.metadata().ok().filter(Metadata::is_file);
+    Ok((Box::new(BufReader::new(file)), source))
 }
 
-/// Opens the output as a buffered writer. When `path` is `None`, returns
-/// a writer over stdout. When `force` is `false`, refuses to overwrite an
-/// existing file. Replace regular files and links without modifying their other names.
-fn create_output(path: Option<&Path>, force: bool) -> io::Result<Box<dyn Write>> {
-    match path {
-        None => Ok(Box::new(BufWriter::new(io::stdout()))),
-        Some(path) => {
-            if force {
-                if let Ok(meta) = std::fs::symlink_metadata(path) {
-                    if meta.is_file() || meta.is_symlink() {
-                        std::fs::remove_file(path)?;
-                    } else {
-                        return Ok(Box::new(BufWriter::new(
-                            File::options().write(true).open(path)?,
-                        )));
-                    }
+/// Opens the output file, as upstream `LZ4IO_openDstFile()`. When `force` is
+/// `false`, refuses to overwrite an existing file. Otherwise, replaces regular files
+/// and links without modifying their other names, and writes to devices and pipes in place.
+/// If `private`, a new file is only accessible by the user, until
+/// [`copy_attributes`] gives it the permissions of the source.
+fn create_output(path: &Path, force: bool, private: bool) -> io::Result<File> {
+    if path == Path::new(NULL_DEVICE) {
+        return File::options().write(true).open(path);
+    }
+    if force {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if !meta.is_file() && !meta.is_symlink() {
+                let file = File::options().write(true).open(path)?;
+                #[cfg(unix)]
+                if !same_inode(&file.metadata()?, &meta) {
+                    return Err(io::Error::other(
+                        "output changed while being opened for overwrite",
+                    ));
                 }
+                return Ok(file);
             }
-            let file = File::options().write(true).create_new(true).open(path)?;
-            Ok(Box::new(BufWriter::new(file)))
+            std::fs::remove_file(path)?;
         }
     }
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    options.open(path)
+}
+
+/// Returns `true` when `path` no longer names the file that was read, which
+/// then gives no attributes (upstream `LZ4IO_srcReplaced()`).
+#[cfg(unix)]
+fn source_replaced(path: &Path, source: &Metadata) -> bool {
+    !std::fs::metadata(path).is_ok_and(|now| same_inode(&now, source))
+}
+
+/// An open file cannot be renamed or removed on Windows.
+#[cfg(not(unix))]
+fn source_replaced(_path: &Path, _source: &Metadata) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn same_inode(a: &Metadata, b: &Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+/// Gives the modification time, owner and permissions of the source to a complete
+/// output file, as upstream `UTIL_setFDStat()`. Devices and pipes are left alone.
+/// Failures are ignored, as upstream does: the owner can usually only be changed by root.
+fn copy_attributes(source: &Metadata, output: &File) {
+    let Ok(current) = output.metadata() else {
+        return;
+    };
+    if !current.is_file() {
+        return;
+    }
+    if let Ok(modified) = source.modified() {
+        let times = FileTimes::new()
+            .set_accessed(SystemTime::now())
+            .set_modified(modified);
+        let _ = output.set_times(times);
+    }
+    #[cfg(unix)]
+    let permissions = {
+        use std::os::unix::fs::{fchown, MetadataExt, PermissionsExt};
+        let mut mode = source.mode() & 0o7777;
+        if fchown(output, Some(source.uid()), Some(source.gid())).is_err() {
+            // With another owner, setuid and setgid would give its identity, not the source's.
+            mode &= !0o6000;
+        }
+        std::fs::Permissions::from_mode(mode)
+    };
+    #[cfg(not(unix))]
+    let permissions = {
+        let mut permissions = current.permissions();
+        permissions.set_readonly(source.permissions().readonly());
+        permissions
+    };
+    let _ = output.set_permissions(permissions);
 }
 
 /// Choose the smallest supported block size that holds the first read,
@@ -556,7 +637,7 @@ mod tests {
             } else {
                 std::fs::hard_link(&path, &alias).unwrap();
             }
-            create_output(Some(&alias), true)
+            create_output(&alias, true, true)
                 .unwrap()
                 .write_all(b"new")
                 .unwrap();
@@ -592,5 +673,74 @@ mod tests {
             std::fs::remove_file(alias).unwrap();
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_is_private_until_it_gets_the_attributes_of_the_source() {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("lz4-attributes-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let [source, packed, restored, other] =
+            ["source", "packed", "restored", "other"].map(|name| dir.join(name));
+        let run = |args: &[&OsStr]| run(Cli::parse_from([&[OsStr::new("lz4")], args].concat()));
+        std::fs::write(&source, b"content").unwrap();
+        let time = SystemTime::UNIX_EPOCH + Duration::new(1_000_000_000, 123_456_000);
+
+        // Independent of the umask, and not inherited from an overwritten file.
+        for mode in [0o600, 0o640, 0o666, 0o400] {
+            for path in [&packed, &restored] {
+                let _ = std::fs::remove_file(path);
+                std::fs::write(path, b"old").unwrap();
+                std::fs::set_permissions(path, Permissions::from_mode(0o644)).unwrap();
+            }
+            let file = File::open(&source).unwrap();
+            file.set_permissions(Permissions::from_mode(mode)).unwrap();
+            file.set_times(FileTimes::new().set_modified(time)).unwrap();
+            run(&["-zf".as_ref(), source.as_ref(), packed.as_ref()]).unwrap();
+            run(&["-df".as_ref(), packed.as_ref(), restored.as_ref()]).unwrap();
+            assert_eq!(std::fs::read(&restored).unwrap(), b"content");
+            for path in [&packed, &restored] {
+                assert_eq!(mode_of(path), mode);
+                let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+                assert_eq!(modified, time);
+            }
+        }
+
+        // While being written, and after a failure.
+        std::fs::set_permissions(&source, Permissions::from_mode(0o644)).unwrap();
+        drop(create_output(&other, false, true).unwrap());
+        assert_eq!(mode_of(&other), 0o600);
+        run(&["-df".as_ref(), source.as_ref(), other.as_ref()]).unwrap_err();
+        assert_eq!(mode_of(&other), 0o600);
+
+        // Default permissions if the source has none to give, such as stdin.
+        drop(create_output(&other, true, false).unwrap());
+        let default = dir.join("default");
+        File::create_new(&default).unwrap();
+        assert_eq!(mode_of(&other), mode_of(&default));
+
+        // A source replaced in the meantime is noticed.
+        let (_, metadata) = open_input(Some(&source), false).unwrap();
+        let metadata = metadata.unwrap();
+        assert!(!source_replaced(&source, &metadata));
+        std::fs::rename(&default, &source).unwrap();
+        assert!(source_replaced(&source, &metadata));
+
+        // Devices are written in place; /dev/null does not need --force.
+        run(&["-z".as_ref(), source.as_ref(), NULL_DEVICE.as_ref()]).unwrap();
+        run(&["-zf".as_ref(), source.as_ref(), NULL_DEVICE.as_ref()]).unwrap();
+        let (_, metadata) = open_input(Some(Path::new(NULL_DEVICE)), false).unwrap();
+        assert!(metadata.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

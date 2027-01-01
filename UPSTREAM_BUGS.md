@@ -23,13 +23,14 @@ B003 to B005 only concern 32-bit programs with a buffer near the top of the addr
 - Evidence: read
 - Location: lz4frame.c:3050, LZ4F_decodeHeader; lz4frame.c:3345, LZ4F_decodeBlock; lz4frame.c:3559 and 3793, LZ4F_decompress
 - Upstream: found in 36f36d0f3e59; latest checked: 9ee3b8ac1043 (2027-01-02); reported: https://github.com/lz4/lz4/pull/2372; fixed in: dev, commit 83b465d21f7b, not released
-- Port: reproduced
+- Port: fixed
 
 The value 0 also stands for "no content size in the header", and all checks are skipped for it. A frame whose header has the field
 with the value 0, but which contains data, is therefore decoded without an error. Every other wrong size gives
 `frameSize_wrong`. LZ4 itself does not write such a field. Suggested fix, as upstream did: remember whether the field was present.
 
-The port has the same rule (`ctx.content_size != 0` in `decode_frame_cblock` and `frame_decompress_stages`, `src/sys.rs`).
+The port remembers whether the field was present (`has_content_size` in `DecompressionCtx`, `src/sys.rs`), and returns
+`frameSize_wrong` for such a frame.
 
 ### LZ4-B002: Decompression to a named pipe or device skips zeros as if the output were a regular file
 - Type: logic

@@ -6,6 +6,7 @@ Translated from [LZ4 v1.12.0](https://github.com/lz4/lz4/tree/36f36d0f3e59668936
 The block and frame formats remain compatible with earlier releases. Compared
 with v1.11.1, HC levels 9 and 10 and linked frames can produce different bytes.
 
+* 2027-01-02: Frames that declare a content size of 0 but contain data are rejected. The CLI keeps output files private until complete, then copies the permissions, owner and modification time of the source, as the original does.
 * 2026-12-28: Updated to LZ4 v1.12.0. Added incomplete block decoding, progressive frame decoding, selective checksum controls and the new CLI defaults.
 * 2026-12-28: Translation of LZ4 v1.11.1 (before: commit `9da37b2eebf082bfab6e57c49be71cc41119a40d`, between v1.10.0 and v1.11.0)
 * 2026-08-01: Added CI

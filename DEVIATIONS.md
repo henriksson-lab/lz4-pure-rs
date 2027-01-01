@@ -50,14 +50,6 @@ The states have another layout and size than in C. Callers that allocate them mu
 - Upstream: `-1` to `-12`, and negative levels with `--fast`; `-l` selects the legacy format
 - Here: `-l N` or `--level N`, from 0 to 12
 
-### LZ4-D008: Attributes of the source file are not copied
-- Reason: unsupported
-- Output: none
-- Upstream: new files are private until complete, then get the owner, permissions and modification time of the source
-- Here: new files get the default permissions of the user
-
-The output from a private file can therefore be readable by others, depending on the umask.
-
 ### LZ4-D009: Decompressed files are not sparse
 - Reason: unsupported
 - Output: none

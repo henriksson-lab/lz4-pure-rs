@@ -329,6 +329,8 @@ struct DecompressionCtx {
     block_checksum: bool,
     content_checksum: bool,
     content_size: u64,
+    /// The header has a content size, which can be 0 (upstream 83b465d21f7b).
+    has_content_size: bool,
     dict_id: c_uint,
     frame_remaining: u64,
     max_block: usize,
@@ -586,6 +588,7 @@ impl Default for DecompressionCtx {
             block_checksum: false,
             content_checksum: false,
             content_size: 0,
+            has_content_size: false,
             dict_id: 0,
             frame_remaining: 0,
             max_block: 0,
@@ -2583,9 +2586,11 @@ pub unsafe extern "C" fn LZ4F_resumeFrame(
     ctx.block_checksum = block_checksum == 1;
     ctx.content_checksum = content_checksum == 1;
     ctx.content_size = content_size;
+    // 0 means unknown in an `LZ4F_frameInfo_t`.
+    ctx.has_content_size = content_size != 0;
     ctx.dict_id = (*frameInfo).dict_id;
     ctx.max_block = block_max_size(ctx.block_size_id);
-    if content_size != 0 {
+    if ctx.has_content_size {
         ctx.frame_remaining = content_size - decodedPos;
     }
     ctx.dictionary.extend_from_slice(decode_history(dict));
@@ -7832,6 +7837,7 @@ fn reset_decompression_ctx(ctx: &mut DecompressionCtx) {
     ctx.skip_block_checksum = false;
     ctx.skip_content_checksum = false;
     ctx.frame_remaining = 0;
+    ctx.has_content_size = false;
 }
 
 /// Append freshly decoded linked-mode output to the decoding history.
@@ -7890,6 +7896,7 @@ fn decode_frame_header(
         ctx.block_checksum = false;
         ctx.content_checksum = false;
         ctx.content_size = 0;
+        ctx.has_content_size = false;
         ctx.dict_id = 0;
         ctx.stage = DStage::GetSFrameSize;
         if from_header {
@@ -7952,6 +7959,7 @@ fn decode_frame_header(
     ctx.ended = false;
     ctx.skippable = false;
     ctx.content_size = 0;
+    ctx.has_content_size = content_size_flag;
     ctx.dict_id = 0;
     ctx.block_independent = block_independent;
     ctx.block_checksum = block_checksum;
@@ -8148,7 +8156,7 @@ fn decode_progressive(ctx: &mut DecompressionCtx, dst: &mut [u8]) -> Result<usiz
         ctx.next_decode = ctx.tmp_in_size + pending.len();
         return Ok(0);
     }
-    if ctx.content_size != 0 {
+    if ctx.has_content_size {
         ctx.frame_remaining = ctx
             .frame_remaining
             .checked_sub(written as u64)
@@ -8194,14 +8202,14 @@ fn decode_frame_cblock(
     let out = if direct { dst } else { &mut ctx.tmp_out[..] };
     let out = &mut out[..remaining];
     let decoded = decompress_frame_block(block, out, decode_history(&ctx.dictionary))?;
-    if ctx.content_size != 0 && decoded as u64 > ctx.frame_remaining {
+    if ctx.has_content_size && decoded as u64 > ctx.frame_remaining {
         return Err(ERROR_FRAME_SIZE_WRONG);
     }
     let out = &out[..decoded];
     if ctx.content_checksum && !ctx.skip_content_checksum {
         ctx.content_hasher.update(out);
     }
-    if ctx.content_size != 0 {
+    if ctx.has_content_size {
         ctx.frame_remaining = ctx.frame_remaining.wrapping_sub(decoded as u64);
     }
     if ctx.block_independent && ctx.block_decoded != 0 {
@@ -8247,6 +8255,7 @@ fn frame_decompress(
         ctx.block_checksum = false;
         ctx.content_checksum = false;
         ctx.content_size = 0;
+        ctx.has_content_size = false;
         ctx.dict_id = 0;
     }
     (sp, dp, result.unwrap_or_else(|code| code))
@@ -8321,7 +8330,7 @@ fn frame_decompress_stages(
                     return Err(ERROR_MAX_BLOCK_SIZE_INVALID);
                 }
                 if block_header & 0x8000_0000 != 0 {
-                    if ctx.content_size != 0 && block_size as u64 > ctx.frame_remaining {
+                    if ctx.has_content_size && block_size as u64 > ctx.frame_remaining {
                         return Err(ERROR_FRAME_SIZE_WRONG);
                     }
                     ctx.progressive_first = false;
@@ -8351,7 +8360,7 @@ fn frame_decompress_stages(
                 if ctx.content_checksum && !ctx.skip_content_checksum {
                     ctx.content_hasher.update(chunk);
                 }
-                if ctx.content_size != 0 {
+                if ctx.has_content_size {
                     ctx.frame_remaining = ctx.frame_remaining.wrapping_sub(n as u64);
                 }
                 let done = n == ctx.tmp_in_target;
@@ -12410,6 +12419,65 @@ mod tests {
             assert_eq!(code, ERROR_FRAME_SIZE_WRONG);
             LZ4F_freeDecompressionContext(dctx);
         }
+    }
+
+    #[test]
+    fn frame_decompress_enforces_declared_content_size_of_zero() {
+        let mut header = vec![0x04, 0x22, 0x4D, 0x18, 0x48, 0x40];
+        header.extend_from_slice(&[0; 8]);
+        header.push((xxhash32(&header[4..], 0) >> 8) as u8);
+        let raw = [5, 0, 0, 0x80, b'h', b'e', b'l', b'l', b'o'];
+        let compressed = [6, 0, 0, 0, 0x50, b'h', b'e', b'l', b'l', b'o'];
+        // One sequence that progressive decoding can write before the block is complete.
+        let mut partial = vec![40, 0, 0, 0, 0x1F, b'a', 1, 0, 10, 0xF0, 5];
+        partial.extend_from_slice(&[b'b'; 20]);
+
+        let decode = |block: &[u8], capacity: usize, step: usize, progressive: bool| {
+            let mut ctx = DecompressionCtx {
+                progressive,
+                ..Default::default()
+            };
+            let mut output = vec![0; capacity];
+            let frame = [&header, block].concat();
+            for chunk in frame.chunks(step) {
+                let (_, written, code) = frame_decompress(&mut ctx, &mut output, chunk);
+                assert_eq!(written, 0);
+                if code == 0 || LZ4F_isError(code) != 0 {
+                    return code;
+                }
+            }
+            panic!("frame neither ended nor failed");
+        };
+        for capacity in [16, 64 * 1024] {
+            for step in [1, 64] {
+                for block in [&raw[..], &compressed] {
+                    assert_eq!(decode(block, capacity, step, false), ERROR_FRAME_SIZE_WRONG);
+                }
+                assert_eq!(decode(&[0; 4], capacity, step, false), 0);
+            }
+        }
+        assert_eq!(
+            decode(&partial, 64 * 1024, 64, true),
+            ERROR_FRAME_SIZE_WRONG
+        );
+
+        // An empty frame has no effect on a following frame without the field.
+        let mut plain = vec![0x04, 0x22, 0x4D, 0x18, 0x40, 0x40];
+        plain.push((xxhash32(&plain[4..], 0) >> 8) as u8);
+        plain.extend_from_slice(&raw);
+        plain.extend_from_slice(&[0; 4]);
+        let mut ctx = DecompressionCtx::default();
+        let mut output = [0; 16];
+        let empty = [&header[..], &[0; 4]].concat();
+        assert_eq!(
+            frame_decompress(&mut ctx, &mut output, &empty),
+            (empty.len(), 0, 0)
+        );
+        assert_eq!(
+            frame_decompress(&mut ctx, &mut output, &plain),
+            (plain.len(), 5, 0)
+        );
+        assert_eq!(&output[..5], b"hello");
     }
 
     fn assert_corrupt_frame_fails(kind: &str, encoded: &[u8], output_len: usize) {
