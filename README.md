@@ -13,7 +13,7 @@ with v1.11.1, HC levels 9 and 10 and linked frames can produce different bytes.
 * 2026-06-14: one difference in output fixed
 * 2026-05-26: new audit. minor semantic drift fixed. performance improved, about on par. RSS is higher and need a future audit
 * 2026-05-16: docstrings added
-* 2026-04-25: On par with speed of original LZ4 on the generated benchmark corpus. Passes a broad fixture suite and matches upstream output on the tested corpus/API paths. More testing should however be done
+* 2026-04-25: On par with speed of original LZ4 on the generated benchmark corpus. Passes a broad fixture suite and matches upstream output on the tested corpus/API paths.
 
 ## This is an LLM-mediated faithful translation, not the original code
 
@@ -108,13 +108,12 @@ installed original `lz4 1.9.4` CLI.
 
 Latest rustification roll-up rerun: 2026-07-14 at Rust repo commit
 `b21ba7267b188b48a79080f3e0a448da05d11a59`, against
-`/home/mahogny/miniconda3/bin/lz4` reporting original `lz4 1.9.4`. The rerun
+the installed original `lz4 1.9.4`. The rerun
 used the generated corpus from `tools/lz4_perf_check.sh`, three runs per row,
 with byte-identical compressed output for compression/HC rows and matching
 decoded bytes for decompression rows. The aggregate excludes one tiny row where
 the system wall time rounded to zero and reports mean system/Rust speedup 1.10x
 and mean Rust/system RSS ratio 1.39 across 21 comparable nonzero paired rows.
-The raw rows are tracked in `pres_rustification/benchmarks/lz4-pure-rs.tsv`.
 
 Wall-clock from `LZ4_PURE_PERF_RUNS=3 tools/lz4_perf_check.sh`, run on
 June 14, 2026, after the persistent fast-stream state work. The comparison
